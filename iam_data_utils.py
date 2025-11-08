@@ -416,31 +416,23 @@ def get_dataframe(
         # Group Policy Boundaries Mapping
         if function_name == "get_group_policy_boundaries":
             try:
-                # Handle boundaries which may be a list within each mapping
-                df = pd.json_normalize(
-                    json_data,
-                    record_path=['boundaries'],
-                    meta=['group_uuid', 'group_name', 'group_owner', 'policy_uuid',
-                          'level_type', 'level_id', 'boundary_count'],
-                    errors='ignore',
-                    meta_prefix='',
-                    record_prefix='boundary_'
-                )
-
-                # If there are no boundaries, create a simpler DataFrame
-                if df.empty:
-                    df = pd.DataFrame(json_data)
-                    if 'boundaries' in df.columns:
-                        # Convert boundaries list to string for display
-                        df['boundaries_list'] = df['boundaries'].apply(
-                            lambda x: ', '.join([b.get('name', b.get('uuid', str(b))) for b in x]) if isinstance(x, list) and x else 'None'
-                        )
+                # Create DataFrame from the flat structure
+                df = pd.DataFrame(json_data)
 
                 if df.empty:
                     log.warning("Resulting DataFrame is empty in get_group_policy_boundaries.")
                     return df
 
-                # Sort by group, then policy
+                # Convert boundaries list to a readable string format
+                # Boundaries are returned as a list of UUIDs (strings)
+                if 'boundaries' in df.columns:
+                    df['boundaries_uuids'] = df['boundaries'].apply(
+                        lambda x: ', '.join(x) if isinstance(x, list) and x else ''
+                    )
+                    # Drop the original boundaries column to avoid Excel serialization issues
+                    df = df.drop(columns=['boundaries'])
+
+                # Sort by group, then policy, then level
                 sort_cols = []
                 if 'group_name' in df.columns:
                     sort_cols.append('group_name')
@@ -457,10 +449,9 @@ def get_dataframe(
                 # Fallback to simpler structure
                 try:
                     df = pd.DataFrame(json_data)
+                    # Drop boundaries column if it exists to prevent Excel issues
                     if 'boundaries' in df.columns:
-                        df['boundaries_list'] = df['boundaries'].apply(
-                            lambda x: ', '.join([str(b) for b in x]) if isinstance(x, list) and x else 'None'
-                        )
+                        df = df.drop(columns=['boundaries'])
                     return df
                 except Exception as e2:
                     log.error(f"pandas error in get_group_policy_boundaries fallback: {e2}")

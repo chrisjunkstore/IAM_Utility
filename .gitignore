@@ -56,3 +56,4 @@ Thumbs.db
 debug_*.py
 test_alternative_endpoints.py
 test_fixed_boundaries.py
+test_boundaries.py
