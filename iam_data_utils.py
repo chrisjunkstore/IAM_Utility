@@ -68,22 +68,59 @@ def get_policies_permissions_list(
     policy_permission_list = []
     policy_list_flattened = []
 
-    # Flatten and collect all policy permissions
-    for policy in policy_list:
+    # Helper function to process a single policy (for parallel processing)
+    def _process_policy(policy: Dict[str, Any]) -> tuple:
+        """Process a single policy and return its permissions data."""
         policy_uuid = policy.get("uuid")
-        details = get_policy(policy_uuid, uuid)
-        if not details:
-            log.warning(f"No details found for policy UUID: {policy_uuid}")
-            continue
-        detail = details[0]  # get_policy returns a list, take the first match
-        if "statements" in detail:
-            policy_permission_list.extend(detail['statements'])
-            policy_info = {k: v for k, v in detail.items() if k != "statements"}
-            for statement in detail.get("statements", []):
-                statement_info = {k: v for k, v in statement.items() if k != "permissions"}
-                for permission in statement.get("permissions", []):
-                    row = {**policy_info, **statement_info, "permission": permission}
-                    policy_list_flattened.append({k: row[k] for k in ["uuid", "name", "description", "effect", "permission"] if k in row})
+        local_permissions = []
+        local_flattened = []
+
+        try:
+            details = get_policy(policy_uuid, uuid)
+            if not details:
+                log.warning(f"No details found for policy UUID: {policy_uuid}")
+                return local_permissions, local_flattened
+
+            detail = details[0]  # get_policy returns a list, take the first match
+            if "statements" in detail:
+                local_permissions.extend(detail['statements'])
+                policy_info = {k: v for k, v in detail.items() if k != "statements"}
+                for statement in detail.get("statements", []):
+                    statement_info = {k: v for k, v in statement.items() if k != "permissions"}
+                    for permission in statement.get("permissions", []):
+                        row = {**policy_info, **statement_info, "permission": permission}
+                        local_flattened.append({k: row[k] for k in ["uuid", "name", "description", "effect", "permission"] if k in row})
+        except Exception as e:
+            log.error(f"Error processing policy {policy_uuid}: {e}")
+
+        return local_permissions, local_flattened
+
+    # PERFORMANCE OPTIMIZATION: Process policies in parallel
+    if len(policy_list) > 5:  # Only parallelize if we have more than 5 policies
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        max_workers = min(10, len(policy_list))
+        log.info(f"Processing {len(policy_list)} policies with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_policy = {
+                executor.submit(_process_policy, policy): policy
+                for policy in policy_list
+            }
+
+            for future in as_completed(future_to_policy):
+                policy = future_to_policy[future]
+                try:
+                    permissions, flattened = future.result()
+                    policy_permission_list.extend(permissions)
+                    policy_list_flattened.extend(flattened)
+                except Exception as e:
+                    log.error(f"Error processing policy {policy.get('uuid')}: {e}")
+    else:
+        # For small policy lists, process sequentially
+        for policy in policy_list:
+            permissions, flattened = _process_policy(policy)
+            policy_permission_list.extend(permissions)
+            policy_list_flattened.extend(flattened)
 
     if not policy_permission_list:
         log.warning("No policy permissions found.")
@@ -241,30 +278,74 @@ def get_dataframe(
                     columns=[col for col in drop_cols if col in df_bindings_normalized.columns],
                     errors="ignore"
                 )
-                # --- Caching for get_policy and get_groups to avoid redundant API calls ---
+                # --- Pre-cache all policies and groups to avoid redundant API calls ---
                 policy_cache: Dict[str, Any] = {}
                 groups_cache: Dict[str, Any] = {}
+
+                # Pre-fetch all groups
                 all_groups = get_groups(uuid, owner_type)
                 for group in all_groups:
                     groups_cache[group["uuid"]] = group
+
+                # Pre-fetch all unique policies needed for this bindings set
+                unique_policy_uuids = df_bindings_normalized["policyUuid"].dropna().unique()
+                log.info(f"Pre-fetching {len(unique_policy_uuids)} unique policies for bindings enrichment...")
+
+                # PERFORMANCE OPTIMIZATION: Fetch policies in parallel
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
+                def _fetch_policy_for_cache(policy_uuid: str) -> tuple:
+                    """Fetch a single policy for caching."""
+                    try:
+                        result = get_policy(policy_uuid, uuid)
+                        return policy_uuid, result
+                    except Exception as e:
+                        log.error(f"Error fetching policy {policy_uuid}: {e}")
+                        return policy_uuid, None
+
+                if len(unique_policy_uuids) > 5:
+                    max_workers = min(10, len(unique_policy_uuids))
+                    log.info(f"Fetching policies with {max_workers} parallel workers...")
+
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        future_to_uuid = {
+                            executor.submit(_fetch_policy_for_cache, policy_uuid): policy_uuid
+                            for policy_uuid in unique_policy_uuids
+                        }
+
+                        for future in as_completed(future_to_uuid):
+                            policy_uuid = future_to_uuid[future]
+                            try:
+                                fetched_uuid, result = future.result()
+                                if result:
+                                    policy_cache[fetched_uuid] = result
+                            except Exception as e:
+                                log.error(f"Error processing policy {policy_uuid}: {e}")
+                else:
+                    # Sequential for small policy sets
+                    for policy_uuid in unique_policy_uuids:
+                        _, result = _fetch_policy_for_cache(policy_uuid)
+                        if result:
+                            policy_cache[policy_uuid] = result
+
+                log.info(f"Cached {len(policy_cache)} policies for enrichment")
+
+                # Now enrich the DataFrame using the pre-populated cache (fast)
                 for idx, row in df_bindings_normalized.iterrows():
                     PolicyUUID = row.get("policyUuid")
                     if not PolicyUUID:
                         log.warning(f"Missing policyUuid in row {idx}")
                         continue
-                    # Policy cache
+                    # Policy enrichment from cache
                     try:
-                        if PolicyUUID in policy_cache:
-                            result = policy_cache[PolicyUUID]
-                        else:
-                            result = get_policy(PolicyUUID, uuid)
-                            policy_cache[PolicyUUID] = result
-                        for item in result:
-                            df_bindings_normalized.at[idx, "policy.name"] = item.get("name")
-                            df_bindings_normalized.at[idx, "policy.description"] = item.get("description")
+                        result = policy_cache.get(PolicyUUID)
+                        if result:
+                            for item in result:
+                                df_bindings_normalized.at[idx, "policy.name"] = item.get("name")
+                                df_bindings_normalized.at[idx, "policy.description"] = item.get("description")
                     except Exception as e:
                         log.error(f"Error enriching policy info for row {idx}: {e}")
-                    # Groups cache
+                    # Groups enrichment from cache
                     try:
                         group_uuid = row.get("groups")
                         group_item = groups_cache.get(group_uuid)
@@ -389,31 +470,103 @@ def get_dataframe(
         # Policies List
         if function_name == "get_policies_list":
             try:
-                df = pd.DataFrame(json_data)
+                log.info(f"Processing policies list - input has {len(json_data)} items")
+                # Use json_normalize to flatten nested structures (similar to boundaries)
+                df = pd.json_normalize(json_data)
+                log.info(f"After json_normalize: {len(df)} rows, columns: {list(df.columns)}")
+
                 if df.empty:
                     log.warning("Resulting DataFrame is empty in get_policies_list.")
                     return df
 
-                # Add statement query as a readable column if it exists
-                if 'statementQuery' in df.columns:
-                    # Keep the statement query for reference
-                    pass
+                # Drop columns that are complex nested structures or unnecessary for Excel viewing
+                columns_to_drop = []
 
-                # If statements exist as a list, create a summary
+                # Drop statements column if it exists (too complex for Excel)
                 if 'statements' in df.columns:
-                    df['statement_count'] = df['statements'].apply(
-                        lambda x: len(x) if isinstance(x, list) else 0
-                    )
-                    # Convert statements to a readable summary
-                    df['statements_summary'] = df['statements'].apply(
-                        lambda x: json.dumps(x, indent=2) if isinstance(x, list) and x else ''
-                    )
-                    # Drop the original statements column to avoid Excel issues
-                    df = df.drop(columns=['statements'])
+                    columns_to_drop.append('statements')
+                    log.info("Found 'statements' column - marking for removal")
+
+                # Drop other potential complex columns
+                for col in df.columns:
+                    # Skip already marked columns
+                    if col in columns_to_drop:
+                        continue
+                    # Skip columns that are still complex lists/dicts after normalization
+                    sample = df[col].dropna().head(1)
+                    if len(sample) > 0:
+                        val = sample.iloc[0]
+                        if isinstance(val, (list, dict)):
+                            columns_to_drop.append(col)
+                            log.info(f"Found complex column '{col}' with type {type(val).__name__} - marking for removal")
+
+                if columns_to_drop:
+                    log.info(f"Dropping {len(columns_to_drop)} complex columns from policies: {columns_to_drop}")
+                    df = df.drop(columns=columns_to_drop, errors='ignore')
+                    log.info(f"After dropping columns: {len(df)} rows, columns: {list(df.columns)}")
+                else:
+                    log.info("No complex columns found to drop")
+
+                # Sort by name if available
+                if "name" in df.columns:
+                    df = df.sort_values(by="name", ascending=True)
 
                 return df
             except Exception as e:
                 log.error(f"pandas error in get_policies_list: {e}")
+                import traceback
+                log.error(f"Traceback: {traceback.format_exc()}")
+                return pd.DataFrame()
+
+        # Policies List Detailed - shows full policy configuration
+        if function_name == "get_policies_list_detailed":
+            try:
+                log.info(f"Processing detailed policies list - input has {len(json_data)} items")
+                # Use json_normalize to flatten nested structures
+                df = pd.json_normalize(json_data)
+                log.info(f"After json_normalize: {len(df)} rows, columns: {list(df.columns)}")
+
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_policies_list_detailed.")
+                    return df
+
+                # Convert statements (policy configuration) to readable JSON string
+                if 'statements' in df.columns:
+                    df['statements'] = df['statements'].apply(
+                        lambda x: json.dumps(x, indent=2) if isinstance(x, (list, dict)) else x
+                    )
+                    log.info("Converted 'statements' column to JSON strings")
+
+                # Convert any other complex columns to JSON strings
+                for col in df.columns:
+                    if col == 'statements':  # Already handled
+                        continue
+                    sample = df[col].dropna().head(1)
+                    if len(sample) > 0:
+                        val = sample.iloc[0]
+                        if isinstance(val, (list, dict)):
+                            df[col] = df[col].apply(
+                                lambda x: json.dumps(x, indent=2) if isinstance(x, (list, dict)) else x
+                            )
+                            log.info(f"Converted complex column '{col}' to JSON strings")
+
+                # Drop unwanted columns that are added by get_policies_api but not relevant for detailed policy view
+                columns_to_drop = ['GroupUUID', 'GroupName', 'GroupType']
+                for col in columns_to_drop:
+                    if col in df.columns:
+                        df = df.drop(columns=[col])
+                        log.info(f"Dropped unwanted column: {col}")
+
+                # Sort by name if available
+                if "name" in df.columns:
+                    df = df.sort_values(by="name", ascending=True)
+
+                log.info(f"Final columns for policies_list_detailed: {list(df.columns)}")
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_policies_list_detailed: {e}")
+                import traceback
+                log.error(f"Traceback: {traceback.format_exc()}")
                 return pd.DataFrame()
 
         # Policies Permissions List
@@ -481,7 +634,9 @@ def get_dataframe(
                     # Pre-fetch all policies to avoid N+1 queries
                     try:
                         from iam_api import get_policies_list_detailed
+                        log.info("Calling get_policies_list_detailed...")
                         all_policies = get_policies_list_detailed(uuid)
+                        log.info(f"get_policies_list_detailed returned {len(all_policies) if all_policies else 0} policies")
                         if all_policies:
                             for policy in all_policies:
                                 policy_uuid = policy.get('uuid')
@@ -489,8 +644,12 @@ def get_dataframe(
                                 if policy_uuid:
                                     policy_cache[policy_uuid] = policy_name
                             log.info(f"Pre-cached {len(policy_cache)} policy names for enrichment")
+                        else:
+                            log.warning("get_policies_list_detailed returned None or empty list")
                     except Exception as e:
-                        log.warning(f"Error pre-fetching policies, will use on-demand lookup: {e}")
+                        log.error(f"Error pre-fetching policies: {e}")
+                        import traceback
+                        log.error(f"Traceback: {traceback.format_exc()}")
 
                     def get_policy_name(policy_uuid):
                         if not policy_uuid:
@@ -518,13 +677,20 @@ def get_dataframe(
 
                     # Get all boundaries once for efficient lookup
                     try:
+                        log.info("Calling get_boundaries...")
                         all_boundaries = get_boundaries(uuid)
-                        for boundary in all_boundaries:
-                            boundary_cache[boundary.get('uuid', '')] = boundary.get('name', '')
-                        log.info(f"Cached {len(boundary_cache)} boundaries for name lookup")
-                        log.debug(f"Boundary cache keys (first 5): {list(boundary_cache.keys())[:5]}")
+                        log.info(f"get_boundaries returned {len(all_boundaries) if all_boundaries else 0} boundaries")
+                        if all_boundaries:
+                            for boundary in all_boundaries:
+                                boundary_cache[boundary.get('uuid', '')] = boundary.get('name', '')
+                            log.info(f"Cached {len(boundary_cache)} boundaries for name lookup")
+                            log.debug(f"Boundary cache keys (first 5): {list(boundary_cache.keys())[:5]}")
+                        else:
+                            log.warning("get_boundaries returned None or empty list")
                     except Exception as e:
-                        log.warning(f"Error fetching boundaries for enrichment: {e}")
+                        log.error(f"Error fetching boundaries for enrichment: {e}")
+                        import traceback
+                        log.error(f"Traceback: {traceback.format_exc()}")
 
                     def get_boundary_names(boundary_uuids):
                         if not boundary_uuids or not isinstance(boundary_uuids, list):
@@ -566,7 +732,10 @@ def get_dataframe(
                 return df
             except Exception as e:
                 log.error(f"pandas error in get_group_policy_boundaries: {e}")
+                import traceback
+                log.error(f"Full traceback: {traceback.format_exc()}")
                 # Fallback to simpler structure
+                log.warning("Falling back to simpler DataFrame without enrichment due to error above")
                 try:
                     df = pd.DataFrame(json_data)
                     # Drop boundaries column if it exists to prevent Excel issues
@@ -640,13 +809,21 @@ def  process_call(args, log) -> None:
     # Special handling for "get_all" call, writing multiple sheets to Excel
     if args.call == "get_all":
         with pd.ExcelWriter(os.path.join(log_dir, "get_all.xlsx")) as writer:
-            def write_sheet(sheet_name, func, *func_args):
+            def write_sheet(sheet_name, func, *func_args, function_name=None):
                 """
                 Helper function to write a DataFrame to a sheet in the Excel writer.
+
+                Args:
+                    sheet_name: Name of the Excel sheet
+                    func: Function to call to get data
+                    *func_args: Arguments to pass to func
+                    function_name: Optional override for function name (used when func is a lambda)
                 """
                 try:
                     json_data = func(*func_args) if func_args else func()
-                    df = get_dataframe(func.__name__, json_data, uuid, getattr(args, "owner", ""))
+                    # Use provided function_name if available, otherwise try func.__name__
+                    fn_name = function_name if function_name else func.__name__
+                    df = get_dataframe(fn_name, json_data, uuid, getattr(args, "owner", ""))
                     if df is None or df.empty:
                         log.warning(f"Skipping sheet '{sheet_name}' because DataFrame is empty.")
                         return
@@ -690,48 +867,38 @@ def  process_call(args, log) -> None:
             else:
                 write_sheet("group_users", lambda: get_group_users(uuid, getattr(args, "owner", "")))
             write_sheet("group_roles", lambda: get_group_roles(uuid, getattr(args, "owner", "")))
-            json_data = get_policies_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
-            if json_data:
-                try:
-                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
-                    if df is not None and not df.empty:
-                        df = sanitize_dataframe_for_excel(df)
-                        df.to_excel(writer, sheet_name="policies", index=False)
-                    else:
-                        log.warning("Skipping 'policies' sheet because DataFrame is empty.")
-                except Exception as e:
-                    log.error(f"Error writing 'policies' sheet: {e}")
             write_sheet("group_policies", lambda: get_group_policies(uuid, getattr(args, "owner", ""), getattr(args, "groupUuid", ""), getattr(args, "groupName", "")))
+
+            # Fetch detailed policies from all levels (global, account, environment)
             json_data = get_policies_list_detailed(uuid)
             if json_data:
                 try:
-                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
+                    df = get_dataframe("get_policies_list_detailed", json_data, uuid, getattr(args, "owner", ""))
+                    if df is not None and not df.empty:
+                        # Don't call sanitize_dataframe_for_excel - we already converted to JSON strings
+                        df.to_excel(writer, sheet_name="policies_list_detailed", index=False)
+                    else:
+                        log.warning("Skipping 'policies_list_detailed' sheet because DataFrame is empty.")
+                except Exception as e:
+                    log.error(f"Error writing 'policies_list_detailed' sheet: {e}")
+            # Fetch policies_permissions_list (now fast due to parallelization)
+            log.info("Fetching policies permissions list (all policies)...")
+            json_data = get_policies_permissions_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
+            if json_data:
+                try:
+                    df = get_dataframe("get_policies_permissions_list", json_data, uuid, getattr(args, "owner", ""))
                     if df is not None and not df.empty:
                         df = sanitize_dataframe_for_excel(df)
-                        df.to_excel(writer, sheet_name="get_policies_list_detailed", index=False)
+                        df.to_excel(writer, sheet_name="policies_permissions", index=False)
+                        log.info(f"Successfully wrote 'policies_permissions' sheet with {len(df)} rows.")
                     else:
-                        log.warning("Skipping 'get_policies_list_detailed' sheet because DataFrame is empty.")
+                        log.warning("Skipping 'policies_permissions' sheet because DataFrame is empty.")
                 except Exception as e:
-                    log.error(f"Error writing 'get_policies_list_detailed' sheet: {e}")
-            # Skip policies_permissions if no group specified (would be too slow and potentially error-prone)
-            if getattr(args, "groupUuid", "") or getattr(args, "groupName", ""):
-                json_data = get_policies_permissions_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
-                if json_data:
-                    try:
-                        df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
-                        if df is not None and not df.empty:
-                            df = sanitize_dataframe_for_excel(df)
-                            df.to_excel(writer, sheet_name="policies_permissions", index=False)
-                        else:
-                            log.warning("Skipping 'policies_permissions' sheet because DataFrame is empty.")
-                    except Exception as e:
-                        log.error(f"Error writing 'policies_permissions' sheet: {e}")
-            else:
-                log.info("Skipping 'policies_permissions' sheet - requires --groupUuid or --groupName")
+                    log.error(f"Error writing 'policies_permissions' sheet: {e}")
 
             # Add boundary sheets
-            write_sheet("boundaries", lambda: get_boundaries(uuid))
-            write_sheet("group_policy_boundaries", lambda: get_group_policy_boundaries(uuid, getattr(args, "owner", "")))
+            write_sheet("boundaries", lambda: get_boundaries(uuid), function_name="get_boundaries")
+            write_sheet("group_policy_boundaries", lambda: get_group_policy_boundaries(uuid, getattr(args, "owner", "")), function_name="get_group_policy_boundaries")
         return
 
     # For all other API calls, dispatch and handle Excel export if requested
@@ -784,15 +951,19 @@ def dispatch_call(args, log):
         "get_group_roles": lambda: get_group_roles(uuid, arg("owner_type")),
         "get_group_user_count": lambda: get_group_user_count(uuid, arg("group_uuid")),
         "get_policy": lambda: get_policy(arg("policyuuid"), uuid),
-        "get_policies": lambda: get_policies_api(
-            arg("policyuuid"),
-            arg("leveltype"),
-            arg("levelid"),
-            arg("categories"),
-            arg("groupuuid"),
-            arg("group"),
-            arg("owner_type"),
-            uuid
+        "get_policies": lambda: (
+            get_policies_list_detailed(uuid)
+            if not arg("leveltype")
+            else get_policies_api(
+                arg("policyuuid"),
+                arg("leveltype"),
+                arg("levelid"),
+                arg("categories"),
+                arg("groupuuid"),
+                arg("group"),
+                arg("owner_type"),
+                uuid
+            )
         ),
         "get_policies_list": lambda: get_policies_list(arg("groupuuid"), arg("group"), arg("owner_type"), uuid),
         "get_group_policies": lambda: get_group_policies(uuid, arg("owner_type"), arg("groupuuid"), arg("group")),

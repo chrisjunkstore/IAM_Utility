@@ -162,9 +162,50 @@ def get_bindings_global(uuid: str) -> Optional[Dict[str, Any]]:
         log.error(f"Error fetching global bindings: {e}")
         return None
 
+def _fetch_tenant_bindings(env: Dict[str, Any], uuid: str) -> Optional[Dict[str, Any]]:
+    """
+    Helper function to fetch bindings for a single tenant (for parallel processing).
+
+    Args:
+        env (Dict[str, Any]): Environment dictionary containing 'id' and 'name'.
+        uuid (str): Account UUID.
+
+    Returns:
+        Optional[Dict[str, Any]]: Bindings result with TENANT and TENANTNAME added, or None on error.
+    """
+    log = get_function_logger("_main")
+    tenant_id = env['id']
+    tenant_name = env.get("name", "")
+    log.info(f"Processing tenant: {tenant_id} ({tenant_name})")
+    api_url = f"https://api.dynatrace.com/iam/v1/repo/environment/{tenant_id}/bindings"
+    try:
+        response = requests.get(api_url, headers=get_header())
+        response.raise_for_status()
+        result = safe_json(response)
+        if result is None or not isinstance(result, dict):
+            log.error(f"API response for tenant {tenant_id} is None or not a dict.")
+            return None
+        if "policyBindings" in result:
+            for item in result["policyBindings"]:
+                item["TENANT"] = tenant_id
+                item["TENANTNAME"] = tenant_name
+            log.info(f"Successfully retrieved bindings for tenant {tenant_id}.")
+            return result
+        else:
+            log.warning(f"No 'policyBindings' found in bindings response for tenant {tenant_id}.")
+            return None
+    except requests.exceptions.RequestException as e:
+        log.error(f"Error fetching bindings for tenant {tenant_id}: {e}")
+        return None
+    except json.JSONDecodeError:
+        log.error(f"Failed to parse JSON output for tenant {tenant_id}.")
+        return None
+
+
 def get_bindings_tenant(tenant: str, uuid: str) -> List[Dict[str, Any]]:
     """
     Retrieve environment/tenant-level policy bindings for all or a specific tenant.
+    Uses parallel processing for improved performance.
 
     Args:
         tenant (str): Tenant ID or name. If empty, retrieves all tenants.
@@ -182,32 +223,37 @@ def get_bindings_tenant(tenant: str, uuid: str) -> List[Dict[str, Any]]:
         if api_response is None or not isinstance(api_response, dict):
             log.error("API response for get_environments_v2 in get_bindings_tenant is None or not a dict.")
             return []
-        for env in api_response.get('data', []):
-            if not tenant or tenant == env['id']:
-                tenant_id = env['id']
-                tenant_name = env.get("name", "")
-                log.info(f"Processing tenant: {tenant_id} ({tenant_name})")
-                api_url = f"https://api.dynatrace.com/iam/v1/repo/environment/{tenant_id}/bindings"
+
+        # Filter environments based on tenant parameter
+        envs_to_process = [
+            env for env in api_response.get('data', [])
+            if not tenant or tenant == env['id']
+        ]
+
+        if not envs_to_process:
+            log.warning(f"No environments found matching tenant filter: {tenant}")
+            return []
+
+        # PERFORMANCE OPTIMIZATION: Process tenants in parallel
+        max_workers = min(10, len(envs_to_process))
+        log.info(f"Processing {len(envs_to_process)} tenants with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_env = {
+                executor.submit(_fetch_tenant_bindings, env, uuid): env
+                for env in envs_to_process
+            }
+
+            for future in as_completed(future_to_env):
+                env = future_to_env[future]
                 try:
-                    response = requests.get(api_url, headers=get_header())
-                    response.raise_for_status()
-                    result = safe_json(response)
-                    if result is None or not isinstance(result, dict):
-                        log.error(f"API response for tenant {tenant_id} is None or not a dict.")
-                        continue
-                    log_api_response(log, logDetails, f"bindings for tenant {tenant_id}", result)
-                    if "policyBindings" in result:
-                        for item in result["policyBindings"]:
-                            item["TENANT"] = tenant_id
-                            item["TENANTNAME"] = tenant_name
+                    result = future.result()
+                    if result:
                         responses.append(result)
-                        log.info(f"Successfully retrieved bindings for tenant {tenant_id}.")
-                    else:
-                        log.warning(f"No 'policyBindings' found in bindings response for tenant {tenant_id}.")
-                except requests.exceptions.RequestException as e:
-                    log.error(f"Error fetching bindings for tenant {tenant_id}: {e}")
-                except json.JSONDecodeError:
-                    log.error(f"Failed to parse JSON output for tenant {tenant_id}.")
+                        log.info(f"Completed processing tenant: {env.get('name')} ({env['id']})")
+                except Exception as e:
+                    log.error(f"Error processing tenant {env.get('name')} ({env['id']}): {e}")
+
         if not responses:
             log.warning("No tenant bindings retrieved.")
             return []
@@ -246,10 +292,62 @@ def get_users(uuid: str) -> Optional[Dict[str, Any]]:
         log.error(f"Error fetching users: {e}")
         return None
 
+def _fetch_user_groups(user_item: Dict[str, Any], uuid: str, owner_type: str) -> List[Dict[str, Any]]:
+    """
+    Helper function to fetch groups for a single user (for parallel processing).
+
+    Args:
+        user_item (Dict[str, Any]): User item containing email.
+        uuid (str): Account UUID.
+        owner_type (str): Owner type filter (e.g., SAML, LOCAL).
+
+    Returns:
+        List[Dict[str, Any]]: List of group dictionaries for this user.
+    """
+    log = get_function_logger("_main")
+    user_email = user_item.get("email", "")
+    data_list = []
+
+    try:
+        api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/users/{user_email}"
+        response = requests.get(api_url, headers=get_header())
+        response.raise_for_status()
+        result = safe_json(response)
+        if result is None or not isinstance(result, dict):
+            log.error(f"API response for user {user_email} is None or not a dict.")
+            return data_list
+
+        for grp in result.get("groups", []):
+            not_type = {"SAML": "LOCAL", "LOCAL": "SAML"}.get(owner_type, "")
+            if not_type and grp.get("owner") == not_type:
+                continue
+            data_list.append({
+                "email": user_item.get("email"),
+                "uid": result.get("uid"),
+                "emergencyContact": result.get("emergencyContact"),
+                "userStatus": result.get("userStatus"),
+                "groupName": grp.get("groupName"),
+                "uuid": grp.get("uuid"),
+                "owner": grp.get("owner"),
+                "description": grp.get("description"),
+                "hidden": grp.get("hidden"),
+                "createdAt": grp.get("createdAt"),
+                "updatedAt": grp.get("updatedAt"),
+            })
+        log.info(f"Retrieved {len(data_list)} groups for user {user_email}")
+        return data_list
+    except requests.exceptions.RequestException as e:
+        log.error(f"Error fetching groups for user {user_email}: {e}")
+        return data_list
+    except json.JSONDecodeError:
+        log.error(f"Failed to parse JSON output for user {user_email}.")
+        return data_list
+
+
 def get_user_groups(uuid: str, owner_type: str, arg_userEmail: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieves user groups for a specific user or all users.
-    Filters by owner_type if provided.
+    Filters by owner_type if provided. Uses parallel processing for improved performance.
 
     Args:
         uuid (str): Account UUID.
@@ -269,41 +367,38 @@ def get_user_groups(uuid: str, owner_type: str, arg_userEmail: Optional[str] = N
             log.warning("No users found in API response.")
             return data_list
 
-        for item in api_response["items"]:
-            user_email = item.get("email", "")
-            if not arg_userEmail or arg_userEmail == user_email:
+        # Filter users based on arg_userEmail parameter
+        users_to_process = [
+            item for item in api_response["items"]
+            if not arg_userEmail or arg_userEmail == item.get("email", "")
+        ]
+
+        if not users_to_process:
+            log.warning(f"No users found matching filter: {arg_userEmail}")
+            return data_list
+
+        # PERFORMANCE OPTIMIZATION: Process users in parallel
+        max_workers = min(10, len(users_to_process))
+        log.info(f"Processing {len(users_to_process)} users with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_user = {
+                executor.submit(_fetch_user_groups, user_item, uuid, owner_type): user_item
+                for user_item in users_to_process
+            }
+
+            for future in as_completed(future_to_user):
+                user_item = future_to_user[future]
                 try:
-                    api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/users/{user_email}"
-                    response = requests.get(api_url, headers=get_header())
-                    response.raise_for_status()
-                    result = safe_json(response)
-                    if result is None or not isinstance(result, dict):
-                        log.error(f"API response for user {user_email} is None or not a dict.")
-                        continue
-                    log_api_response(log, logDetails, f"groups for user {user_email}", result)
-                    for grp in result.get("groups", []):
-                        not_type = {"SAML": "LOCAL", "LOCAL": "SAML"}.get(owner_type, "")
-                        if not_type and grp.get("owner") == not_type:
-                            continue
-                        data_list.append({
-                            "email": item.get("email"),
-                            "uid": result.get("uid"),
-                            "emergencyContact": result.get("emergencyContact"),
-                            "userStatus": result.get("userStatus"),
-                            "groupName": grp.get("groupName"),
-                            "uuid": grp.get("uuid"),
-                            "owner": grp.get("owner"),
-                            "description": grp.get("description"),
-                            "hidden": grp.get("hidden"),
-                            "createdAt": grp.get("createdAt"),
-                            "updatedAt": grp.get("updatedAt"),
-                        })
-                except requests.exceptions.RequestException as e:
-                    log.error(f"Error fetching groups for user {user_email}: {e}")
-                except json.JSONDecodeError:
-                    log.error(f"Failed to parse JSON output for user {user_email}.")
+                    user_groups = future.result()
+                    data_list.extend(user_groups)
+                    log.info(f"Completed processing user: {user_item.get('email')}")
+                except Exception as e:
+                    log.error(f"Error processing user {user_item.get('email')}: {e}")
+
         log.info(f"Successfully retrieved {inspect.currentframe().f_code.co_name}.")
         log.info(f"Total user groups found: {len(data_list)}")
+        log_api_response(log, logDetails, "all user groups", data_list)
         return data_list
     except Exception as e:
         log.error(f"Error in get_user_groups: {e}")
@@ -341,8 +436,42 @@ def get_groups(uuid: str, owner_type: Optional[str] = None) -> List[Dict[str, An
         for item in groups:
             if not_type and item.get('owner') == not_type:
                 continue
-            item["group_user_count"] = get_group_user_count(uuid, item["uuid"])
             filtered_groups.append(item)
+
+        # PERFORMANCE OPTIMIZATION: Fetch user counts in parallel
+        if filtered_groups:
+            max_workers = min(10, len(filtered_groups))
+            log.info(f"Fetching user counts for {len(filtered_groups)} groups with {max_workers} parallel workers...")
+
+            # Helper function to fetch user count for a single group
+            def _fetch_user_count(group):
+                group_uuid = group["uuid"]
+                try:
+                    count = get_group_user_count(uuid, group_uuid)
+                    return group_uuid, count
+                except Exception as e:
+                    log.error(f"Error fetching user count for group {group_uuid}: {e}")
+                    return group_uuid, 0
+
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_group = {
+                    executor.submit(_fetch_user_count, group): group
+                    for group in filtered_groups
+                }
+
+                # Collect results
+                user_counts = {}
+                for future in as_completed(future_to_group):
+                    try:
+                        group_uuid, count = future.result()
+                        user_counts[group_uuid] = count
+                    except Exception as e:
+                        log.error(f"Error processing user count future: {e}")
+
+            # Add user counts to groups
+            for group in filtered_groups:
+                group["group_user_count"] = user_counts.get(group["uuid"], 0)
+
         log.info(f"Total groups after filtering: {len(filtered_groups)}")
         _groups_cache[cache_key] = filtered_groups
         return filtered_groups
@@ -350,9 +479,54 @@ def get_groups(uuid: str, owner_type: Optional[str] = None) -> List[Dict[str, An
         log.error(f"Error fetching groups: {e}")
         return []
 
+def _fetch_group_users(group: Dict[str, Any], uuid: str) -> List[Dict[str, Any]]:
+    """
+    Helper function to fetch users for a single group (for parallel processing).
+
+    Args:
+        group (Dict[str, Any]): Group dictionary containing uuid, name, and owner.
+        uuid (str): Account UUID.
+
+    Returns:
+        List[Dict[str, Any]]: List of user dictionaries for this group.
+    """
+    log = get_function_logger("_main")
+    group_uuid = group['uuid']
+    group_name = group["name"]
+    owner = group["owner"]
+    data_list = []
+
+    try:
+        api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/users"
+        response = requests.get(api_url, headers=get_header())
+        response.raise_for_status()
+        result = safe_json(response)
+        if result is None or not isinstance(result, dict):
+            log.error(f"API response for group {group_uuid} is None or not a dict.")
+            return data_list
+
+        if "items" in result:
+            for item in result["items"]:
+                item["GROUPUUID"] = group_uuid
+                item["GROUPNAME"] = group_name
+                item["GROUPTYPE"] = owner
+                data_list.append(item)
+            log.info(f"Retrieved {len(result['items'])} users for group {group_name} ({group_uuid}).")
+        else:
+            log.warning(f"No users found for group {group_name} ({group_uuid}).")
+        return data_list
+    except requests.exceptions.RequestException as e:
+        log.error(f"Error fetching users for group {group_name} ({group_uuid}): {e}")
+        return data_list
+    except json.JSONDecodeError:
+        log.error(f"Failed to parse JSON output for group {group_name} ({group_uuid}).")
+        return data_list
+
+
 def get_group_users(uuid: str, owner_type: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieves all users for each group, filtered by TYPE if specified.
+    Uses parallel processing for improved performance.
 
     Args:
         uuid (str): Account UUID.
@@ -370,35 +544,39 @@ def get_group_users(uuid: str, owner_type: Optional[str] = None) -> List[Dict[st
         if group_list is None or not isinstance(group_list, list):
             log.error("group_list is None or not a list in get_group_users.")
             return []
-        for group in group_list:
-            if not owner_type or owner_type == group['owner']:
-                group_uuid = group['uuid']
-                group_name = group["name"]
-                owner = group["owner"]
+
+        # Filter groups based on owner_type
+        groups_to_process = [
+            group for group in group_list
+            if not owner_type or owner_type == group['owner']
+        ]
+
+        if not groups_to_process:
+            log.warning(f"No groups found matching owner_type filter: {owner_type}")
+            return []
+
+        # PERFORMANCE OPTIMIZATION: Process groups in parallel
+        max_workers = min(10, len(groups_to_process))
+        log.info(f"Processing {len(groups_to_process)} groups with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_group = {
+                executor.submit(_fetch_group_users, group, uuid): group
+                for group in groups_to_process
+            }
+
+            for future in as_completed(future_to_group):
+                group = future_to_group[future]
                 try:
-                    api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/users"
-                    response = requests.get(api_url, headers=get_header())
-                    response.raise_for_status()
-                    result = safe_json(response)
-                    if result is None or not isinstance(result, dict):
-                        log.error(f"API response for group {group_uuid} is None or not a dict.")
-                        continue
-                    log_api_response(log, logDetails, f"users for group {group_name}", result)
-                    if "items" in result:
-                        for item in result["items"]:
-                            item["GROUPUUID"] = group_uuid
-                            item["GROUPNAME"] = group_name
-                            item["GROUPTYPE"] = owner
-                            data_list.append(item)
-                        log.info(f"Retrieved {len(result['items'])} users for group {group_name} ({group_uuid}).")
-                    else:
-                        log.warning(f"No users found for group {group_name} ({group_uuid}).")
-                except requests.exceptions.RequestException as e:
-                    log.error(f"Error fetching users for group {group_name} ({group_uuid}): {e}")
-                except json.JSONDecodeError:
-                    log.error(f"Failed to parse JSON output for group {group_name} ({group_uuid}).")
+                    group_users = future.result()
+                    data_list.extend(group_users)
+                    log.info(f"Completed processing group: {group.get('name')} ({group['uuid']})")
+                except Exception as e:
+                    log.error(f"Error processing group {group.get('name')} ({group['uuid']}): {e}")
+
         log.info(f"Successfully retrieved {inspect.currentframe().f_code.co_name}.")
         log.info(f"Total users retrieved across all groups: {len(data_list)}")
+        log_api_response(log, logDetails, "all group users", data_list)
         return data_list
     except Exception as e:
         log.error(f"Error in get_group_users: {e}")
@@ -450,9 +628,58 @@ def get_group_policies(uuid: str, owner_type: Optional[str], groupuuid: Optional
     log.info(f"Total group policies found: {len(policy_list)}")
     return policy_list
 
+def _fetch_group_roles(group: Dict[str, Any], uuid: str) -> List[Dict[str, Any]]:
+    """
+    Helper function to fetch roles for a single group (for parallel processing).
+
+    Args:
+        group (Dict[str, Any]): Group dictionary containing uuid and name.
+        uuid (str): Account UUID.
+
+    Returns:
+        List[Dict[str, Any]]: List of role dictionaries for this group.
+    """
+    log = get_function_logger("_main")
+    group_uuid = group.get("uuid")
+    group_name = group.get("name")
+    role_list = []
+
+    log.info(f"Processing group: {group_name} ({group_uuid})")
+    api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/permissions"
+    try:
+        response = requests.get(api_url, headers=get_header())
+        response.raise_for_status()
+        result = safe_json(response)
+        group_base = {
+            "group_uuid": group_uuid,
+            "group_name": group_name,
+            "description": result.get("name"),
+            "group_type": result.get("owner")
+        }
+        if "permissions" in result and isinstance(result["permissions"], list):
+            if result["permissions"]:
+                for item in result["permissions"]:
+                    merged = {**group_base, **item}
+                    role_list.append(merged)
+            else:
+                role_list.append(group_base)
+            log.info(f"Retrieved {len(result['permissions'])} roles for group {group_name} ({group_uuid}).")
+        else:
+            log.warning(f"No roles found for group {group_name} ({group_uuid}).")
+            role_list.append(result)
+        return role_list
+    except requests.exceptions.RequestException as e:
+        log.error(f"Error fetching roles for group {group_name} ({group_uuid}): {e}")
+        return role_list
+    except json.JSONDecodeError:
+        log.error(f"Failed to parse JSON output for group {group_name} ({group_uuid}).")
+        return role_list
+
+
 def get_group_roles(uuid: str, owner_type: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieves roles for each group via API.
+    Uses parallel processing for improved performance.
 
     Args:
         uuid (str): Account UUID.
@@ -470,40 +697,39 @@ def get_group_roles(uuid: str, owner_type: Optional[str] = None) -> List[Dict[st
         if not group_list:
             log.warning("No groups found to process in get_group_roles.")
             return []
-        for group in group_list:
-            if not owner_type or owner_type == group.get('owner'):
-                group_uuid = group.get("uuid")
-                group_name = group.get("name")
-                log.info(f"Processing group: {group_name} ({group_uuid})")
-                api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/permissions"
+
+        # Filter groups based on owner_type
+        groups_to_process = [
+            group for group in group_list
+            if not owner_type or owner_type == group.get('owner')
+        ]
+
+        if not groups_to_process:
+            log.warning(f"No groups found matching owner_type filter: {owner_type}")
+            return []
+
+        # PERFORMANCE OPTIMIZATION: Process groups in parallel
+        max_workers = min(10, len(groups_to_process))
+        log.info(f"Processing {len(groups_to_process)} groups with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_group = {
+                executor.submit(_fetch_group_roles, group, uuid): group
+                for group in groups_to_process
+            }
+
+            for future in as_completed(future_to_group):
+                group = future_to_group[future]
                 try:
-                    response = requests.get(api_url, headers=get_header())
-                    response.raise_for_status()
-                    result = safe_json(response)
-                    log_api_response(log, logDetails, f"roles for group {group_name}", result)
-                    group_base = {
-                        "group_uuid": group_uuid,
-                        "group_name": group_name,
-                        "description": result.get("name"),
-                        "group_type": result.get("owner")
-                    }
-                    if "permissions" in result and isinstance(result["permissions"], list):
-                        if result["permissions"]:
-                            for item in result["permissions"]:
-                                merged = {**group_base, **item}
-                                role_list.append(merged)
-                        else:
-                            role_list.append(group_base)
-                        log.info(f"Retrieved roles for group {group_name} ({group_uuid}).")
-                    else:
-                        log.warning(f"No roles found for group {group_name} ({group_uuid}).")
-                        role_list.append(result)
-                except requests.exceptions.RequestException as e:
-                    log.error(f"Error fetching roles for group {group_name} ({group_uuid}): {e}")
-                except json.JSONDecodeError:
-                    log.error(f"Failed to parse JSON output for group {group_name} ({group_uuid}).")
+                    group_roles = future.result()
+                    role_list.extend(group_roles)
+                    log.info(f"Completed processing group: {group.get('name')} ({group.get('uuid')})")
+                except Exception as e:
+                    log.error(f"Error processing group {group.get('name')} ({group.get('uuid')}): {e}")
+
         log.info(f"Successfully retrieved {inspect.currentframe().f_code.co_name}.")
         log.info(f"Total group roles found: {len(role_list)}")
+        log_api_response(log, logDetails, "all group roles", role_list)
         return role_list
     except Exception as e:
         log.error(f"Error in get_group_roles: {e}")
@@ -739,24 +965,24 @@ def get_policies_list(
 # -------------------------------
 def get_policies_list_detailed(uuid: str) -> List[Dict[str, Any]]:
     """
-    Retrieves all detailed policies for global, account, and environment levels.
+    Retrieves all detailed policies with full configuration (statements) for global, account, and environment levels.
 
     Args:
         uuid (str): Account UUID.
 
     Returns:
-        List[Dict[str, Any]]: A combined list of policy dictionaries.
+        List[Dict[str, Any]]: A combined list of detailed policy dictionaries with statements.
     """
     log = get_function_logger("_main")
     setBegin(inspect.currentframe().f_code.co_name)
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)
-    policy_list = []
+    policy_list_basic = []
 
-    # Helper to fetch and extend policy_list for a given level
+    # Helper to fetch and extend basic policy list for a given level
     def fetch_and_extend(level_type, level_id):
         result = get_policies_api( "", level_type, level_id, "DATA_ACCESS,DYNATRACE_ACCESS,CUSTOM", "", "", "", uuid)
         if result:
-            policy_list.extend(result)
+            policy_list_basic.extend(result)
 
     # Global level
     fetch_and_extend("global", "global")
@@ -769,12 +995,69 @@ def get_policies_list_detailed(uuid: str) -> List[Dict[str, Any]]:
     for env in api_response.get('data', []):
         fetch_and_extend("environment", env['id'])
 
-    log.info(f"Successfully retrieved {inspect.currentframe().f_code.co_name}.")
-    log.info(f"Total detailed policies: {len(policy_list)}")
-    # Only log the full JSON if needed, as it can be very large
-    logDetails.info(json.dumps(policy_list, indent=4))
+    log.info(f"Found {len(policy_list_basic)} policies, now fetching full details...")
 
-    return policy_list
+    # Now fetch full details (with statements) for each policy
+    detailed_policies = []
+
+    # Helper function to fetch detailed policy (for parallel processing)
+    def _fetch_policy_detail(policy: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Fetch full details for a single policy."""
+        policy_uuid = policy.get("uuid")
+        try:
+            details = get_policy(policy_uuid, uuid)
+            if details and len(details) > 0:
+                # get_policy returns a list, take the first match
+                detailed_policy = details[0]
+                # Add level information from the basic policy
+                detailed_policy["LevelType"] = policy.get("LevelType")
+                detailed_policy["LevelID"] = policy.get("LevelID")
+                return detailed_policy
+            else:
+                log.warning(f"No details found for policy UUID: {policy_uuid}")
+                return None
+        except Exception as e:
+            log.error(f"Error fetching details for policy {policy_uuid}: {e}")
+            return None
+
+    # PERFORMANCE OPTIMIZATION: Fetch policy details in parallel
+    if len(policy_list_basic) > 5:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        max_workers = min(10, len(policy_list_basic))
+        log.info(f"Fetching full details for {len(policy_list_basic)} policies with {max_workers} parallel workers...")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_policy = {
+                executor.submit(_fetch_policy_detail, policy): policy
+                for policy in policy_list_basic
+            }
+
+            for future in as_completed(future_to_policy):
+                policy = future_to_policy[future]
+                try:
+                    detailed = future.result()
+                    if detailed:
+                        detailed_policies.append(detailed)
+                except Exception as e:
+                    log.error(f"Error processing policy {policy.get('uuid')}: {e}")
+    else:
+        # For small policy lists, process sequentially
+        for policy in policy_list_basic:
+            detailed = _fetch_policy_detail(policy)
+            if detailed:
+                detailed_policies.append(detailed)
+
+    log.info(f"Successfully retrieved {len(detailed_policies)} detailed policies with full configuration.")
+
+    # Remove unwanted fields that were added by get_policies_api but aren't relevant for detailed policy view
+    fields_to_remove = ['GroupUUID', 'GroupName', 'GroupType']
+    for policy in detailed_policies:
+        for field in fields_to_remove:
+            policy.pop(field, None)
+
+    logDetails.info(json.dumps(detailed_policies, indent=4))
+
+    return detailed_policies
 
 # -------------------------------
 # Boundary Functions

@@ -26,7 +26,7 @@ def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
     """
     global _token_cache
     log = get_function_logger("_main")
-    setBegin(inspect.currentframe().f_code.co_name)
+    # Removed setBegin() to reduce logging overhead - get_header is called for every API request
 
     uuid = get_env_var("DT_UUID")
     client_id = get_env_var("DT_CLIENT_ID")
@@ -62,7 +62,7 @@ def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
         buffer_time = max(60, expires_in * 0.1)  # 10% of lifetime or 60s, whichever is larger
 
         if time_elapsed < (expires_in - buffer_time):
-            log.debug(f"Using cached token (age: {int(time_elapsed)}s, expires in: {int(expires_in - time_elapsed)}s)")
+            # Using cached token - no logging for normal operation (reduces noise)
             return _token_cache["headers"]
         else:
             log.info(f"Token expiring soon (age: {int(time_elapsed)}s, lifetime: {expires_in}s), refreshing...")
@@ -78,7 +78,7 @@ def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
     }
     try:
         encoded_body = urlencode(body)
-        log.info("Requesting access token...")
+        log.info("Requesting OAuth access token...")
         response = requests.post(
             token_url,
             data=encoded_body,
@@ -94,16 +94,14 @@ def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
             log.error(f"Access token not found in response: {token_data}")
             return None
 
-        # Log granted scopes for debugging
-        granted_scopes = token_data.get("scope", "")
-        log.info(f"Token granted with scopes: {granted_scopes}")
-
         # Optionally print the token for debugging (controlled by env var)
         if os.environ.get("DT_VIEW_TOKEN", "0").lower() in ("1", "true", "yes"):
+            granted_scopes = token_data.get("scope", "")
             print(f"Access Token: {access_token}")
             print(f"BODY: {body}")
             print(f"Granted Scopes: {granted_scopes}")
-        log.info("Successfully retrieved access token.")
+
+        log.info("Successfully retrieved OAuth access token.")
 
         # Update cache with new token and metadata
         _token_cache["headers"] = {
