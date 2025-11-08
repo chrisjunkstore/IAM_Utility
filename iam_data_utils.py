@@ -365,6 +365,25 @@ def get_dataframe(
                 df = pd.DataFrame(json_data)
                 if df.empty:
                     log.warning("Resulting DataFrame is empty in get_policies_list.")
+                    return df
+
+                # Add statement query as a readable column if it exists
+                if 'statementQuery' in df.columns:
+                    # Keep the statement query for reference
+                    pass
+
+                # If statements exist as a list, create a summary
+                if 'statements' in df.columns:
+                    df['statement_count'] = df['statements'].apply(
+                        lambda x: len(x) if isinstance(x, list) else 0
+                    )
+                    # Convert statements to a readable summary
+                    df['statements_summary'] = df['statements'].apply(
+                        lambda x: json.dumps(x, indent=2) if isinstance(x, list) and x else ''
+                    )
+                    # Drop the original statements column to avoid Excel issues
+                    df = df.drop(columns=['statements'])
+
                 return df
             except Exception as e:
                 log.error(f"pandas error in get_policies_list: {e}")
@@ -423,13 +442,61 @@ def get_dataframe(
                     log.warning("Resulting DataFrame is empty in get_group_policy_boundaries.")
                     return df
 
-                # Convert boundaries list to a readable string format
-                # Boundaries are returned as a list of UUIDs (strings)
-                if 'boundaries' in df.columns:
+                # Enrich with policy names
+                if 'policy_uuid' in df.columns and uuid:
+                    log.info("Enriching group_policy_boundaries with policy names...")
+                    policy_cache: Dict[str, str] = {}
+
+                    def get_policy_name(policy_uuid):
+                        if not policy_uuid:
+                            return ''
+                        if policy_uuid in policy_cache:
+                            return policy_cache[policy_uuid]
+                        try:
+                            policy_data = get_policy(policy_uuid, uuid)
+                            if policy_data and len(policy_data) > 0:
+                                name = policy_data[0].get('name', '')
+                                policy_cache[policy_uuid] = name
+                                return name
+                        except Exception as e:
+                            log.debug(f"Error fetching policy name for {policy_uuid}: {e}")
+                        return ''
+
+                    df['policy_name'] = df['policy_uuid'].apply(get_policy_name)
+
+                # Enrich with boundary names
+                if 'boundaries' in df.columns and uuid:
+                    log.info("Enriching group_policy_boundaries with boundary names...")
+                    boundary_cache: Dict[str, str] = {}
+
+                    # Get all boundaries once for efficient lookup
+                    try:
+                        all_boundaries = get_boundaries(uuid)
+                        for boundary in all_boundaries:
+                            boundary_cache[boundary.get('uuid', '')] = boundary.get('name', '')
+                    except Exception as e:
+                        log.warning(f"Error fetching boundaries for enrichment: {e}")
+
+                    def get_boundary_names(boundary_uuids):
+                        if not boundary_uuids or not isinstance(boundary_uuids, list):
+                            return ''
+                        names = []
+                        for b_uuid in boundary_uuids:
+                            name = boundary_cache.get(b_uuid, b_uuid)  # Fall back to UUID if name not found
+                            names.append(name)
+                        return ', '.join(names)
+
+                    df['boundaries_names'] = df['boundaries'].apply(get_boundary_names)
                     df['boundaries_uuids'] = df['boundaries'].apply(
                         lambda x: ', '.join(x) if isinstance(x, list) and x else ''
                     )
                     # Drop the original boundaries column to avoid Excel serialization issues
+                    df = df.drop(columns=['boundaries'])
+                elif 'boundaries' in df.columns:
+                    # No uuid provided, just convert to string
+                    df['boundaries_uuids'] = df['boundaries'].apply(
+                        lambda x: ', '.join(x) if isinstance(x, list) and x else ''
+                    )
                     df = df.drop(columns=['boundaries'])
 
                 # Sort by group, then policy, then level
