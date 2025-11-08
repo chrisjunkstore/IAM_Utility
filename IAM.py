@@ -24,11 +24,11 @@ Required Environment Variables:
     DT_CLIENT_ID      - OAuth Client ID
     DT_CLIENT_SECRET  - OAuth Client Secret
 
-Required OAuth Scopes:
-    account-idm-read iam:users:read iam:groups:read account-idm-write account-env-read 
-    account-env-write iam-policies-management iam:policies:write iam:policies:read 
-    iam:bindings:write iam:bindings:read iam:effective-permissions:read 
-    iam:service-users:use iam:limits:read
+Required OAuth Scopes (Read-Only):
+    account-idm-read iam:users:read iam:groups:read account-env-read
+    iam:policies:read iam:bindings:read iam:boundaries:read
+    iam:effective-permissions:read iam:service-users:use iam:limits:read
+    iam-policies-management (required for boundaries endpoint, see README for details)
 
 Author: J Timothy Stewart
 Date: 2025-07-07

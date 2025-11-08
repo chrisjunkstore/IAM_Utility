@@ -1,3 +1,4 @@
-requests
-pandas
-openpyxl
+# Core dependencies with version constraints for stability and security
+requests>=2.31.0,<3.0.0
+pandas>=2.0.0,<3.0.0
+openpyxl>=3.1.0,<4.0.0

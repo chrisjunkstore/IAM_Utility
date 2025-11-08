@@ -4,7 +4,7 @@ import inspect
 from typing import Any, Dict, Optional, List, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from iam_auth import get_header
+from iam_auth import get_header, api_request_with_retry
 from iam_logging_utils import get_function_logger, setBegin
 
 # --- In-memory Caches ---
@@ -69,8 +69,7 @@ def get_environments_v1(uuid: str) -> Optional[Dict[str, Any]]:
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)    
     try:
         url = f"https://api.dynatrace.com/env/v1/accounts/{uuid}/environments"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_environments_v1 is not a dict.")
@@ -96,8 +95,7 @@ def get_environments_v2(uuid: str) -> Optional[Dict[str, Any]]:
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)    
     try:
         url = f"https://api.dynatrace.com/env/v2/accounts/{uuid}/environments"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_environments_v2 is not a dict.")
@@ -123,8 +121,7 @@ def get_bindings_account(uuid: str) -> Optional[Dict[str, Any]]:
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)    
     try:
         url = f"https://api.dynatrace.com/iam/v1/repo/account/{uuid}/bindings"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_bindings_account is not a dict.")
@@ -150,8 +147,7 @@ def get_bindings_global(uuid: str) -> Optional[Dict[str, Any]]:
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)    
     try:
         url = "https://api.dynatrace.com/iam/v1/repo/global/global/bindings"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_bindings_global is not a dict.")
@@ -179,8 +175,7 @@ def _fetch_tenant_bindings(env: Dict[str, Any], uuid: str) -> Optional[Dict[str,
     log.info(f"Processing tenant: {tenant_id} ({tenant_name})")
     api_url = f"https://api.dynatrace.com/iam/v1/repo/environment/{tenant_id}/bindings"
     try:
-        response = requests.get(api_url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', api_url)
         result = safe_json(response)
         if result is None or not isinstance(result, dict):
             log.error(f"API response for tenant {tenant_id} is None or not a dict.")
@@ -280,8 +275,7 @@ def get_users(uuid: str) -> Optional[Dict[str, Any]]:
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)
     try:
         url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/users"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_users is not a dict.")
@@ -310,8 +304,7 @@ def _fetch_user_groups(user_item: Dict[str, Any], uuid: str, owner_type: str) ->
 
     try:
         api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/users/{user_email}"
-        response = requests.get(api_url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', api_url)
         result = safe_json(response)
         if result is None or not isinstance(result, dict):
             log.error(f"API response for user {user_email} is None or not a dict.")
@@ -424,8 +417,7 @@ def get_groups(uuid: str, owner_type: Optional[str] = None) -> List[Dict[str, An
     setBegin(inspect.currentframe().f_code.co_name)
     try:
         url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
         if not isinstance(data, dict):
             log.error("API response for get_groups is not a dict.")
@@ -498,8 +490,7 @@ def _fetch_group_users(group: Dict[str, Any], uuid: str) -> List[Dict[str, Any]]
 
     try:
         api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/users"
-        response = requests.get(api_url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', api_url)
         result = safe_json(response)
         if result is None or not isinstance(result, dict):
             log.error(f"API response for group {group_uuid} is None or not a dict.")
@@ -647,8 +638,7 @@ def _fetch_group_roles(group: Dict[str, Any], uuid: str) -> List[Dict[str, Any]]
     log.info(f"Processing group: {group_name} ({group_uuid})")
     api_url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/permissions"
     try:
-        response = requests.get(api_url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', api_url)
         result = safe_json(response)
         group_base = {
             "group_uuid": group_uuid,
@@ -750,8 +740,7 @@ def get_group_user_count(uuid: str, group_uuid: str) -> int:
     setBegin(inspect.currentframe().f_code.co_name)
     try:
         url = f"https://api.dynatrace.com/iam/v1/accounts/{uuid}/groups/{group_uuid}/users"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         result = safe_json(response)
         return result.get("count", 0)
     except Exception as e:
@@ -805,11 +794,7 @@ def get_policies_api(
     logDetails.info(f"API URL: {api_url}")
 
     try:
-        response = requests.get(api_url, headers=get_header())
-        if response.status_code == 404:
-            log.warning(f"Resource not found (404) for {LevelType}/{LevelID}/{Querystring}")
-            return []
-        response.raise_for_status()
+        response = api_request_with_retry('GET', api_url)
         result = response.json()
         log.info(f"Successfully retrieved get_policies details for {LevelType}/{LevelID}/{Querystring}")
         logDetails.info(json.dumps(response.json(), indent=4))
@@ -848,12 +833,19 @@ def get_policies_api(
         logDetails.info(json.dumps(result, indent=4))
         return result
 
+    except requests.exceptions.HTTPError as e:
+        # Handle 404 as a special case (resource not found is not an error for our use case)
+        if e.response and e.response.status_code == 404:
+            log.warning(f"Resource not found (404) for {LevelType}/{LevelID}/{Querystring}")
+            return []
+        log.error(f"HTTP error fetching policy details: {e}")
+        return []
     except requests.exceptions.RequestException as e:
         log.error(f"Error fetching policy details: {e}")
         return []
-    
+
 # -------------------------------
-_policy_cache = {}
+# get_policy function uses the module-level _policy_cache declared at top of file
 def get_policy(PolicyUUID: str, uuid: str) -> List[Dict[str, Any]]:
     """
     Retrieves a policy by UUID, searching global, account, and environment levels.
@@ -1099,12 +1091,11 @@ def get_boundaries(uuid: str) -> List[Dict[str, Any]]:
             logDetails.info(f"Request URL: {url}")
             logDetails.info(f"Request params: {params}")
 
-            response = requests.get(url, headers=get_header(), params=params)
+            response = api_request_with_retry('GET', url, params=params)
 
             log.info(f"Response status code: {response.status_code}")
             logDetails.info(f"Response headers: {dict(response.headers)}")
 
-            response.raise_for_status()
             data = safe_json(response)
 
             # Log the raw response structure for debugging
@@ -1174,8 +1165,7 @@ def get_boundary_details(uuid: str, boundary_uuid: str) -> Optional[Dict[str, An
 
     try:
         url = f"https://api.dynatrace.com/iam/v1/repo/account/{uuid}/boundaries/{boundary_uuid}"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
 
         if not isinstance(data, dict):
@@ -1281,8 +1271,7 @@ def get_binding_details(level_type: str, level_id: str, group_uuid: str, uuid: s
     try:
         # Use the bindings endpoint with groupUuid query parameter to get full binding details including boundaries
         url = f"https://api.dynatrace.com/iam/v1/repo/{level_type}/{level_id}/bindings?groupUuid={group_uuid}"
-        response = requests.get(url, headers=get_header())
-        response.raise_for_status()
+        response = api_request_with_retry('GET', url)
         data = safe_json(response)
 
         if not isinstance(data, dict):

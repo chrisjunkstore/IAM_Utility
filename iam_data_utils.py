@@ -1,6 +1,7 @@
 import os
 import pandas as pd
 from typing import Any, Dict, List, Optional, Union
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import inspect
 import json
 import re
@@ -97,7 +98,6 @@ def get_policies_permissions_list(
 
     # PERFORMANCE OPTIMIZATION: Process policies in parallel
     if len(policy_list) > 5:  # Only parallelize if we have more than 5 policies
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         max_workers = min(10, len(policy_list))
         log.info(f"Processing {len(policy_list)} policies with {max_workers} parallel workers...")
 
@@ -292,8 +292,6 @@ def get_dataframe(
                 log.info(f"Pre-fetching {len(unique_policy_uuids)} unique policies for bindings enrichment...")
 
                 # PERFORMANCE OPTIMIZATION: Fetch policies in parallel
-                from concurrent.futures import ThreadPoolExecutor, as_completed
-
                 def _fetch_policy_for_cache(policy_uuid: str) -> tuple:
                     """Fetch a single policy for caching."""
                     try:
@@ -330,32 +328,29 @@ def get_dataframe(
 
                 log.info(f"Cached {len(policy_cache)} policies for enrichment")
 
-                # Now enrich the DataFrame using the pre-populated cache (fast)
-                for idx, row in df_bindings_normalized.iterrows():
-                    PolicyUUID = row.get("policyUuid")
-                    if not PolicyUUID:
-                        log.warning(f"Missing policyUuid in row {idx}")
-                        continue
-                    # Policy enrichment from cache
-                    try:
-                        result = policy_cache.get(PolicyUUID)
-                        if result:
-                            for item in result:
-                                df_bindings_normalized.at[idx, "policy.name"] = item.get("name")
-                                df_bindings_normalized.at[idx, "policy.description"] = item.get("description")
-                    except Exception as e:
-                        log.error(f"Error enriching policy info for row {idx}: {e}")
-                    # Groups enrichment from cache
-                    try:
-                        group_uuid = row.get("groups")
-                        group_item = groups_cache.get(group_uuid)
-                        if group_item:
-                            df_bindings_normalized.at[idx, "group.name"] = group_item.get("name")
-                            df_bindings_normalized.at[idx, "group.description"] = group_item.get("description")
-                            df_bindings_normalized.at[idx, "group.type"] = group_item.get("owner")
-                            df_bindings_normalized.at[idx, "group.user_count"] = group_item.get("group_user_count")
-                    except Exception as e:
-                        log.error(f"Error enriching group info for row {idx}: {e}")
+                # PERFORMANCE OPTIMIZATION: Vectorized DataFrame enrichment (much faster than iterrows)
+                # Create mapping dictionaries from caches
+                policy_names = {}
+                policy_descs = {}
+                for uuid_key, details in policy_cache.items():
+                    if details and len(details) > 0:
+                        policy_names[uuid_key] = details[0].get("name")
+                        policy_descs[uuid_key] = details[0].get("description")
+
+                group_names = {uuid_key: group.get("name") for uuid_key, group in groups_cache.items()}
+                group_descs = {uuid_key: group.get("description") for uuid_key, group in groups_cache.items()}
+                group_types = {uuid_key: group.get("owner") for uuid_key, group in groups_cache.items()}
+                group_counts = {uuid_key: group.get("group_user_count") for uuid_key, group in groups_cache.items()}
+
+                # Apply mappings using vectorized map operations (10-100x faster than iterrows)
+                df_bindings_normalized["policy.name"] = df_bindings_normalized["policyUuid"].map(policy_names)
+                df_bindings_normalized["policy.description"] = df_bindings_normalized["policyUuid"].map(policy_descs)
+                df_bindings_normalized["group.name"] = df_bindings_normalized["groups"].map(group_names)
+                df_bindings_normalized["group.description"] = df_bindings_normalized["groups"].map(group_descs)
+                df_bindings_normalized["group.type"] = df_bindings_normalized["groups"].map(group_types)
+                df_bindings_normalized["group.user_count"] = df_bindings_normalized["groups"].map(group_counts)
+
+                log.info("Completed vectorized enrichment of bindings DataFrame")
                 df_bindings_normalized["levelType"] = json_data.get("levelType")
                 df_bindings_normalized["levelId"] = json_data.get("levelId")
                 new_order = [

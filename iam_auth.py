@@ -12,6 +12,10 @@ from iam_config import get_env_var
 # Token cache to avoid unnecessary requests
 _token_cache: Dict[str, Any] = {"headers": None, "fetched_at": 0.0, "expires_in": 300}
 
+# Shared session for connection pooling (thread-safe for reads)
+# Using a session reuses TCP connections for better performance
+_session = requests.Session()
+
 def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
     """
     Retrieves an OAuth2 access token and returns headers for API requests.
@@ -79,7 +83,7 @@ def get_header(force_refresh: bool = False) -> Optional[Dict[str, str]]:
     try:
         encoded_body = urlencode(body)
         log.info("Requesting OAuth access token...")
-        response = requests.post(
+        response = _session.post(
             token_url,
             data=encoded_body,
             headers={"Content-Type": "application/x-www-form-urlencoded"}
@@ -135,18 +139,20 @@ def api_request_with_retry(
     method: str,
     url: str,
     max_retries: int = 2,
+    max_rate_limit_retries: int = 4,
     **kwargs
 ) -> requests.Response:
     """
-    Makes an API request with automatic retry on authentication failures.
+    Makes an API request with automatic retry on authentication failures and rate limits.
 
     Automatically refreshes OAuth token and retries on 401/403 errors.
-    This handles cases where the token expires mid-execution.
+    Handles 429 rate limit errors with intelligent backoff using API-provided timing.
 
     Args:
         method (str): HTTP method (GET, POST, etc.)
         url (str): Request URL
-        max_retries (int): Maximum number of retry attempts (default: 2)
+        max_retries (int): Maximum number of retry attempts for auth errors (default: 2)
+        max_rate_limit_retries (int): Maximum retries for 429 rate limits (default: 4)
         **kwargs: Additional arguments to pass to requests (params, data, etc.)
 
     Returns:
@@ -161,11 +167,33 @@ def api_request_with_retry(
     if 'headers' not in kwargs:
         kwargs['headers'] = get_header()
 
-    for attempt in range(max_retries + 1):
+    rate_limit_attempts = 0
+    for attempt in range(max_retries + max_rate_limit_retries + 1):
         try:
-            response = requests.request(method, url, **kwargs)
+            response = _session.request(method, url, **kwargs)
 
-            # Check for auth errors
+            # Check for rate limiting (429) - has its own retry budget
+            if response.status_code == 429 and rate_limit_attempts < max_rate_limit_retries:
+                rate_limit_attempts += 1
+
+                # Try to get Retry-After header from API (Dynatrace often provides this)
+                if 'Retry-After' in response.headers:
+                    try:
+                        retry_after = int(response.headers['Retry-After'])
+                        log.warning(f"Rate limited (429), API suggests waiting {retry_after}s (attempt {rate_limit_attempts}/{max_rate_limit_retries})...")
+                    except (ValueError, TypeError):
+                        # If header exists but can't be parsed, use default
+                        retry_after = 15
+                        log.warning(f"Rate limited (429), using default {retry_after}s backoff (attempt {rate_limit_attempts}/{max_rate_limit_retries})...")
+                else:
+                    # No Retry-After header, use sensible default
+                    retry_after = 15
+                    log.warning(f"Rate limited (429), no Retry-After header - using {retry_after}s backoff (attempt {rate_limit_attempts}/{max_rate_limit_retries})...")
+
+                time.sleep(retry_after)
+                continue  # Retry after waiting
+
+            # Check for auth errors (401, 403)
             if response.status_code in (401, 403) and attempt < max_retries:
                 log.warning(f"Received {response.status_code} error, refreshing token and retrying (attempt {attempt + 1}/{max_retries})...")
 
@@ -178,7 +206,7 @@ def api_request_with_retry(
                     log.error("Failed to refresh OAuth token")
                     response.raise_for_status()  # Raise the original error
 
-            # If not an auth error, or we're out of retries, return/raise
+            # If not an auth/rate limit error, or we're out of retries, return/raise
             response.raise_for_status()
             return response
 
