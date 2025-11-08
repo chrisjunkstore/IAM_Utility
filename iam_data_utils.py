@@ -1,0 +1,688 @@
+import os
+import pandas as pd
+from typing import Any, Dict, List, Optional, Union
+import inspect
+import json
+import re
+
+from iam_api import (
+    get_policy, get_groups, get_policies_list, get_bindings_tenant, get_environments_v2,
+    get_environments_v1, get_bindings_global, get_bindings_account, get_users,
+    get_user_groups, get_group_users, get_group_roles, get_policies_list_detailed,
+    get_group_user_count, get_policies_api, get_group_policies, get_boundaries,
+    get_group_policy_boundaries
+)
+from iam_logging_utils import get_function_logger, setBegin, get_log_dir
+from iam_config import get_env_var
+
+def get_policies_permissions_list(
+    GroupUUID: str,
+    GroupName: str,
+    GroupType: str,
+    uuid: str
+) -> List[Dict[str, Any]]:
+    """
+    Retrieves all policies permissions for global, account, and environment levels.
+    Returns a normalized list of policy permissions.
+
+    Args:
+        GroupUUID (str): Group UUID.
+        GroupName (str): Group name.
+        GroupType (str): Group type (e.g., SAML, LOCAL).
+        uuid (str): Account UUID.
+
+    Returns:
+        List[Dict[str, Any]]: List of normalized policy permissions.
+    """
+    log = get_function_logger("_main")
+    setBegin(inspect.currentframe().f_code.co_name)
+    logDetails = get_function_logger(inspect.currentframe().f_code.co_name)
+    policy_list = get_policies_list(GroupUUID, GroupName, GroupType, uuid)
+    policy_permission_list = []
+    policy_list_flattened = []
+
+    # Flatten and collect all policy permissions
+    for policy in policy_list:
+        policy_uuid = policy.get("uuid")
+        details = get_policy(policy_uuid, uuid)
+        if not details:
+            log.warning(f"No details found for policy UUID: {policy_uuid}")
+            continue
+        detail = details[0]  # get_policy returns a list, take the first match
+        if "statements" in detail:
+            policy_permission_list.extend(detail['statements'])
+            policy_info = {k: v for k, v in detail.items() if k != "statements"}
+            for statement in detail.get("statements", []):
+                statement_info = {k: v for k, v in statement.items() if k != "permissions"}
+                for permission in statement.get("permissions", []):
+                    row = {**policy_info, **statement_info, "permission": permission}
+                    policy_list_flattened.append({k: row[k] for k in ["uuid", "name", "description", "effect", "permission"] if k in row})
+
+    if not policy_permission_list:
+        log.warning("No policy permissions found.")
+        return []
+
+    df_policy_permission_list = pd.DataFrame(policy_permission_list)
+    if df_policy_permission_list.empty or "permissions" not in df_policy_permission_list.columns:
+        log.warning("No permissions to normalize.")
+        return []
+
+    # Normalize and pivot permissions for reporting
+    df_permissions_normalized = df_policy_permission_list.explode("permissions")
+    df_permissions_normalized = df_permissions_normalized.sort_values(by=["effect", "permissions"], ascending=[True, True])[["effect", "permissions"]]
+    df_permissions = df_permissions_normalized.groupby(["effect", "permissions"], as_index=False).first()
+
+    def clean_column_name(col):
+        """Cleans column names for DataFrame compatibility."""
+        col = col.strip()
+        col = re.sub(r"[^\w]+", "_", col)
+        col = re.sub(r"__+", "_", col)
+        return col.lower()
+
+    # Add effect columns for each policy
+    for policy in policy_list_flattened:
+        colName = clean_column_name(policy["name"])
+        logDetails.info(f"{colName}  {policy['effect']}  {policy['permission']}")
+        df_permissions.loc[
+            (df_permissions["effect"] == policy["effect"]) & (df_permissions["permissions"] == policy["permission"]),
+            colName
+        ] = policy["effect"]
+
+    df_permissions = df_permissions.fillna("")
+    df_permissions = df_permissions.rename(columns={"effect": "Effect", "permissions": "Permissions"})
+    df_permissions = df_permissions[["Effect", "Permissions"] + [col for col in df_permissions.columns if col not in ["Effect", "Permissions"]]]
+    df_permissions = df_permissions.reset_index(drop=True)
+    df_permissions = df_permissions.applymap(lambda x: x.strip() if isinstance(x, str) else x)
+    dict_list = df_permissions.replace(r'^\s*$', None, regex=True).to_dict(orient="records")
+
+    log.info(f"Successfully retrieved {inspect.currentframe().f_code.co_name}.")
+    logDetails.info(json.dumps(dict_list, indent=4))
+
+    return dict_list
+
+def get_dataframe(
+    function_name: str,
+    json_data: Union[Dict[str, Any], List[Any]],
+    uuid: Optional[str] = None,
+    owner_type: Optional[str] = None
+) -> pd.DataFrame:
+    """
+    Returns a pandas DataFrame based on the function name and JSON data.
+    Handles flattening and normalization for various API responses.
+
+    Args:
+        function_name (str): Name of the function or API call.
+        json_data (Union[Dict, List]): The JSON data to convert.
+        uuid (Optional[str]): Account UUID for context.
+        owner_type (Optional[str]): Owner type for context.
+
+    Returns:
+        pd.DataFrame: The resulting DataFrame, or empty DataFrame on error.
+    """
+    log = get_function_logger("_main")
+    try:
+        if json_data is None:
+            log.warning("No data provided to  get_dataframe.")
+            return pd.DataFrame()
+
+        # Users
+        if function_name == "get_users":
+            try:
+                df = pd.json_normalize(json_data["items"])
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_users.")
+                    return df
+                return df.sort_values(by="email", ascending=True)
+            except Exception as e:
+                log.error(f"Error processing get_users DataFrame: {e}")
+                return pd.DataFrame()
+
+        # Groups
+        if function_name == "get_groups":
+            try:
+                df = pd.json_normalize(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_groups.")
+                    return df
+                return df.sort_values(
+                    by=["owner", "name"], ascending=[False, True]
+                )[
+                    ["owner", "name", "uuid", "description", "group_user_count", "hidden", "createdAt", "updatedAt", "federatedAttributeValues"]
+                ]
+            except Exception as e:
+                log.error(f"Error processing get_groups DataFrame: {e}")
+                return pd.DataFrame()
+
+        # User Groups
+        if function_name == "get_user_groups":
+            try:
+                df = pd.json_normalize(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_user_groups.")
+                    return df
+                return df.sort_values(by=["email", "groupName"], ascending=True)
+            except Exception as e:
+                log.error(f"Error processing get_user_groups DataFrame: {e}")
+                return pd.DataFrame()
+
+        # Environments v1
+        if function_name == "get_environments_v1":
+            try:
+                df_main = pd.DataFrame([json_data])
+                df_bindings = df_main.explode("managementZoneResources")
+                df_result = pd.json_normalize(df_bindings["managementZoneResources"])
+                if df_result.empty:
+                    log.warning("Resulting DataFrame is empty in get_environments_v1.")
+                return df_result
+            except Exception as e:
+                log.error(f"pandas error in get_environments_v1: {e}")
+                return pd.DataFrame()
+
+        # Environments v2
+        if function_name == "get_environments_v2":
+            try:
+                df_main = pd.DataFrame([json_data])
+                df_bindings = df_main.explode("data")
+                df_result = pd.json_normalize(df_bindings["data"])
+                if df_result.empty:
+                    log.warning("Resulting DataFrame is empty in get_environments_v2.")
+                return df_result
+            except Exception as e:
+                log.error(f"pandas error in get_environments_v2: {e}")
+                return pd.DataFrame()
+
+        # Bindings Tenant
+        if function_name == "get_bindings_tenant":
+            try:
+                df_main = pd.DataFrame([json_data])
+                if "policyBindings" not in df_main.columns:
+                    return df_main
+                df_bindings = df_main.explode("policyBindings")
+                for col in ["policy.name", "policy.description", "group.name", "group.description", "group.type", "group.user_count"]:
+                    df_bindings[col] = None
+                df_bindings_normalized = pd.json_normalize(df_bindings["policyBindings"])
+                if df_bindings_normalized.empty:
+                    log.warning("df_bindings_normalized is empty in get_bindings_tenant.")
+                    return df_bindings_normalized
+                if "groups" in df_bindings_normalized.columns:
+                    df_bindings_normalized = df_bindings_normalized.explode("groups")
+                drop_cols = [
+                    "parameters.oauthScopes", "parameters.userId", "parameters.endDate",
+                    "metadata.id", "metadata.createdBy", "metadata.requestId", "metadata.iam-deleteAfter"
+                ]
+                df_bindings_normalized = df_bindings_normalized.drop(
+                    columns=[col for col in drop_cols if col in df_bindings_normalized.columns],
+                    errors="ignore"
+                )
+                # --- Caching for get_policy and get_groups to avoid redundant API calls ---
+                policy_cache: Dict[str, Any] = {}
+                groups_cache: Dict[str, Any] = {}
+                all_groups = get_groups(uuid, owner_type)
+                for group in all_groups:
+                    groups_cache[group["uuid"]] = group
+                for idx, row in df_bindings_normalized.iterrows():
+                    PolicyUUID = row.get("policyUuid")
+                    if not PolicyUUID:
+                        log.warning(f"Missing policyUuid in row {idx}")
+                        continue
+                    # Policy cache
+                    try:
+                        if PolicyUUID in policy_cache:
+                            result = policy_cache[PolicyUUID]
+                        else:
+                            result = get_policy(PolicyUUID, uuid)
+                            policy_cache[PolicyUUID] = result
+                        for item in result:
+                            df_bindings_normalized.at[idx, "policy.name"] = item.get("name")
+                            df_bindings_normalized.at[idx, "policy.description"] = item.get("description")
+                    except Exception as e:
+                        log.error(f"Error enriching policy info for row {idx}: {e}")
+                    # Groups cache
+                    try:
+                        group_uuid = row.get("groups")
+                        group_item = groups_cache.get(group_uuid)
+                        if group_item:
+                            df_bindings_normalized.at[idx, "group.name"] = group_item.get("name")
+                            df_bindings_normalized.at[idx, "group.description"] = group_item.get("description")
+                            df_bindings_normalized.at[idx, "group.type"] = group_item.get("owner")
+                            df_bindings_normalized.at[idx, "group.user_count"] = group_item.get("group_user_count")
+                    except Exception as e:
+                        log.error(f"Error enriching group info for row {idx}: {e}")
+                df_bindings_normalized["levelType"] = json_data.get("levelType")
+                df_bindings_normalized["levelId"] = json_data.get("levelId")
+                new_order = [
+                    "policyUuid", "policy.name", "policy.description", "groups", "group.type",
+                    "group.name", "group.description", "group.user_count", "levelType", "levelId"
+                ]
+                missing_cols = [col for col in new_order if col not in df_bindings_normalized.columns]
+                for col in missing_cols:
+                    df_bindings_normalized[col] = None
+                if df_bindings_normalized.empty:
+                    log.warning("df_bindings_normalized is empty after enrichment in get_bindings_tenant.")
+                    return df_bindings_normalized
+                return df_bindings_normalized[new_order]
+            except Exception as e:
+                log.error(f"Error processing get_bindings_tenant DataFrame: {e}")
+                return pd.DataFrame()
+
+        # Bindings Global
+        if function_name == "get_bindings_global":
+            try:
+                df_main = pd.DataFrame([json_data])
+                if "policyBindings" not in df_main.columns:
+                    return df_main
+                df_bindings = df_main.explode("policyBindings")
+                df_bindings_normalized = pd.json_normalize(df_bindings["policyBindings"])
+                if df_bindings_normalized.empty:
+                    log.warning("df_bindings_normalized is empty in get_bindings_global.")
+                    return df_bindings_normalized
+                if "groups" in df_bindings.columns:
+                    df_bindings_normalized = df_bindings_normalized.explode("groups")
+                df_bindings_normalized["levelType"] = json_data.get("levelType")
+                df_bindings_normalized["levelId"] = json_data.get("levelId")
+                return df_bindings_normalized
+            except Exception as e:
+                log.error(f"pandas error in get_bindings_global: {e}")
+                return pd.DataFrame()
+
+        # Bindings Account
+        if function_name == "get_bindings_account":
+            try:
+                df_main = pd.DataFrame([json_data])
+                if "policyBindings" not in df_main.columns:
+                    return df_main
+                df_bindings = df_main.explode("policyBindings")
+                df_bindings_normalized = pd.json_normalize(df_bindings["policyBindings"])
+                if df_bindings_normalized.empty:
+                    log.warning("df_bindings_normalized is empty in get_bindings_account.")
+                    return df_bindings_normalized
+                df_bindings_normalized = df_bindings_normalized.explode("groups")
+                drop_cols = ["metadata.createdBy", "metadata.reason"]
+                df_bindings_normalized = df_bindings_normalized.drop(
+                    columns=[col for col in drop_cols if col in df_bindings_normalized.columns],
+                    errors="ignore"
+                )
+                df_bindings_normalized["levelType"] = json_data.get("levelType")
+                df_bindings_normalized["levelId"] = json_data.get("levelId")
+                return df_bindings_normalized
+            except Exception as e:
+                log.error(f"pandas error in get_bindings_account: {e}")
+                return pd.DataFrame()
+
+        # Group Users
+        if function_name == "get_group_users":
+            try:
+                df = pd.json_normalize(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_group_users.")
+                    return df
+                return df.sort_values(by="email", ascending=True)
+            except Exception as e:
+                log.error(f"pandas error in get_group_users: {e}")
+                return pd.DataFrame()
+
+        # Group Roles
+        if function_name == "get_group_roles":
+            try:
+                df = pd.json_normalize(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_group_roles.")
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_group_roles: {e}")
+                return pd.DataFrame()
+
+        # Policy
+        if function_name == "get_policy":
+            try:
+                df_policy = pd.DataFrame(json_data)
+                if df_policy.empty:
+                    log.warning("df_policy is empty in get_policy.")
+                    return df_policy
+                df_statements = df_policy.explode("statements").reset_index(drop=True)
+                if df_statements.empty:
+                    log.warning("df_statements is empty after explode in get_policy.")
+                    return df_statements
+                df_statements = pd.json_normalize(df_statements["statements"])
+                if df_statements.empty:
+                    log.warning("df_statements is empty after normalize in get_policy.")
+                    return df_statements
+                df_statements_normalized = df_statements.explode("permissions")
+                if df_statements_normalized.empty:
+                    log.warning("df_statements_normalized is empty after explode in get_policy.")
+                    return df_statements_normalized
+                df_statements_normalized["conditions"] = df_statements_normalized["conditions"].apply(
+                    lambda x: x if isinstance(x, list) else []
+                )
+                return df_statements_normalized
+            except Exception as e:
+                log.error(f"pandas error in get_policy: {e}")
+                return pd.DataFrame()
+
+        # Policies List
+        if function_name == "get_policies_list":
+            try:
+                df = pd.DataFrame(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_policies_list.")
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_policies_list: {e}")
+                return pd.DataFrame()
+
+        # Policies Permissions List
+        if function_name == "get_policies_permissions_list":
+            try:
+                df = pd.DataFrame(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_policies_permissions_list.")
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_policies_permissions_list: {e}")
+                return pd.DataFrame()
+
+        # Group Policies
+        if function_name == "get_group_policies":
+            try:
+                df = pd.DataFrame(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_group_policies.")
+                    return df
+                return df.sort_values(
+                    by=["GroupType", "GroupName", "LevelType", "LevelID", "name"],
+                    ascending=[False, True, True, True, True]
+                )[
+                    ["GroupType", "GroupName", "GroupUUID", "group_user_count", "LevelType", "LevelID", "name", "uuid", "description", "tags"]
+                ]
+            except Exception as e:
+                log.error(f"pandas error sorting/selecting columns in get_group_policies: {e}")
+                return df
+
+        # Boundaries
+        if function_name == "get_boundaries":
+            try:
+                df = pd.json_normalize(json_data)
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_boundaries.")
+                    return df
+                # Sort by name if available
+                if "name" in df.columns:
+                    return df.sort_values(by="name", ascending=True)
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_boundaries: {e}")
+                return pd.DataFrame()
+
+        # Group Policy Boundaries Mapping
+        if function_name == "get_group_policy_boundaries":
+            try:
+                # Handle boundaries which may be a list within each mapping
+                df = pd.json_normalize(
+                    json_data,
+                    record_path=['boundaries'],
+                    meta=['group_uuid', 'group_name', 'group_owner', 'policy_uuid',
+                          'level_type', 'level_id', 'boundary_count'],
+                    errors='ignore',
+                    meta_prefix='',
+                    record_prefix='boundary_'
+                )
+
+                # If there are no boundaries, create a simpler DataFrame
+                if df.empty:
+                    df = pd.DataFrame(json_data)
+                    if 'boundaries' in df.columns:
+                        # Convert boundaries list to string for display
+                        df['boundaries_list'] = df['boundaries'].apply(
+                            lambda x: ', '.join([b.get('name', b.get('uuid', str(b))) for b in x]) if isinstance(x, list) and x else 'None'
+                        )
+
+                if df.empty:
+                    log.warning("Resulting DataFrame is empty in get_group_policy_boundaries.")
+                    return df
+
+                # Sort by group, then policy
+                sort_cols = []
+                if 'group_name' in df.columns:
+                    sort_cols.append('group_name')
+                if 'policy_uuid' in df.columns:
+                    sort_cols.append('policy_uuid')
+                if 'level_type' in df.columns:
+                    sort_cols.append('level_type')
+
+                if sort_cols:
+                    return df.sort_values(by=sort_cols, ascending=True)
+                return df
+            except Exception as e:
+                log.error(f"pandas error in get_group_policy_boundaries: {e}")
+                # Fallback to simpler structure
+                try:
+                    df = pd.DataFrame(json_data)
+                    if 'boundaries' in df.columns:
+                        df['boundaries_list'] = df['boundaries'].apply(
+                            lambda x: ', '.join([str(b) for b in x]) if isinstance(x, list) and x else 'None'
+                        )
+                    return df
+                except Exception as e2:
+                    log.error(f"pandas error in get_group_policy_boundaries fallback: {e2}")
+                    return pd.DataFrame()
+
+        # Fallback: try to create a DataFrame from the data
+        try:
+            if isinstance(json_data, list):
+                df = pd.DataFrame(json_data)
+            else:
+                df = pd.DataFrame([json_data])
+            if df.empty:
+                log.warning("Resulting DataFrame is empty in fallback case.")
+            return df
+        except Exception as e:
+            log.error(f"Error in fallback DataFrame creation: {e}")
+            return pd.DataFrame()
+
+    except Exception as e:
+        log.error(f"Error in  get_dataframe for function '{function_name}': {e}")
+        return pd.DataFrame()
+
+def  process_call(args, log) -> None:
+    """
+    Handles the main logic for processing a CLI/API call, including dispatching the call,
+    handling Excel export, and using the correct log directory.
+
+    Args:
+        args: Parsed CLI arguments (argparse.Namespace).
+        log: Logger instance for logging.
+
+    Returns:
+        None
+    """
+    log = get_function_logger("_main")    
+    uuid = get_env_var("DT_UUID")
+    if not uuid:
+        log.error("UUID is required but not set.")
+        return
+
+    log_dir = get_log_dir()  # Use the logging utility to get the log directory
+
+    # Special handling for tenant bindings export
+    if args.call == "get_bindings_tenant":
+        json_data = get_bindings_tenant(getattr(args, "tenant", ""), uuid)
+        if not json_data:
+            log.error(f"No tenant bindings found for tenant: {getattr(args, 'tenant', '')}")
+            return
+        if args.excel:
+            # Collect DataFrames for each tenant and merge
+            dfs = [get_dataframe(args.call, item, uuid, getattr(args, "owner", "")) for item in json_data]
+            dfs = [df for df in dfs if df is not None and not df.empty]
+            if not dfs:
+                log.warning("No non-empty DataFrames to write for get_bindings_tenant.")
+                return
+            df_merged = pd.concat(dfs, ignore_index=True)
+            if df_merged.empty:
+                log.warning("Merged DataFrame is empty for get_bindings_tenant.")
+                return
+            # Write to Excel in the correct log directory
+            df_merged.to_excel(os.path.join(log_dir, "get_bindings_tenant.xlsx"), sheet_name="PolicyBindings", index=False)
+        return
+
+    # Special handling for "get_all" call, writing multiple sheets to Excel
+    if args.call == "get_all":
+        with pd.ExcelWriter(os.path.join(log_dir, "get_all.xlsx")) as writer:
+            def write_sheet(sheet_name, func, *func_args):
+                """
+                Helper function to write a DataFrame to a sheet in the Excel writer.
+                """
+                try:
+                    json_data = func(*func_args) if func_args else func()
+                    df = get_dataframe(func.__name__, json_data, uuid, getattr(args, "owner", ""))
+                    if df is None or df.empty:
+                        log.warning(f"Skipping sheet '{sheet_name}' because DataFrame is empty.")
+                        return
+                    df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+                except Exception as e:
+                    log.error(f"Error writing sheet '{sheet_name}': {e}")
+
+            # Write various sheets, handling user/group/policy data
+            write_sheet("environments", lambda: get_environments_v2(uuid))
+            write_sheet("managementZones", lambda: get_environments_v1(uuid))
+            write_sheet("bindings_global", lambda: get_bindings_global(uuid))
+            json_data = get_bindings_tenant(getattr(args, "tenant", ""), uuid)
+            if not json_data:
+                log.error(f"No tenant bindings found for tenant: {getattr(args, 'tenant', '')}")
+            else:
+                dfs = [get_dataframe("get_bindings_tenant", item, uuid, getattr(args, "owner", "")) for item in json_data]
+                dfs = [df for df in dfs if df is not None and not df.empty]
+                if not dfs:
+                    log.warning("No non-empty DataFrames to write for bindings_tenant.")
+                else:
+                    df_merged = pd.concat(dfs, ignore_index=True)
+                    if not df_merged.empty:
+                        try:
+                            df_merged.to_excel(writer, sheet_name="bindings_tenant", index=False)
+                        except Exception as e:
+                            log.error(f"Error writing 'bindings_tenant' sheet: {e}")
+                    else:
+                        log.warning("Merged DataFrame is empty for bindings_tenant.")
+            write_sheet("bindings_account", lambda: get_bindings_account(uuid))
+            if getattr(args, "noUsers", False):
+                log.info("Skipping user-related sheets as --noUsers is set.")
+            else:
+                write_sheet("users", lambda: get_users(uuid))
+                write_sheet("user_groups", lambda: get_user_groups(uuid, getattr(args, "owner", ""), getattr(args, "userEmail", "")))
+            write_sheet("groups", lambda: get_groups(uuid, getattr(args, "owner", "")))
+            if getattr(args, "noUsers", False): 
+                log.info("Skipping group user and role sheets as --noUsers is set.")
+            else:
+                write_sheet("group_users", lambda: get_group_users(uuid, getattr(args, "owner", "")))
+            write_sheet("group_roles", lambda: get_group_roles(uuid, getattr(args, "owner", "")))
+            json_data = get_policies_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
+            if json_data:
+                try:
+                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
+                    if df is not None and not df.empty:
+                        df.to_excel(writer, sheet_name="policies", index=False)
+                    else:
+                        log.warning("Skipping 'policies' sheet because DataFrame is empty.")
+                except Exception as e:
+                    log.error(f"Error writing 'policies' sheet: {e}")
+            write_sheet("group_policies", lambda: get_group_policies(uuid, getattr(args, "owner", ""), getattr(args, "groupUuid", ""), getattr(args, "groupName", "")))
+            json_data = get_policies_list_detailed(uuid)
+            if json_data:
+                try:
+                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
+                    if df is not None and not df.empty:
+                        df.to_excel(writer, sheet_name="get_policies_list_detailed", index=False)
+                    else:
+                        log.warning("Skipping 'get_policies_list_detailed' sheet because DataFrame is empty.")
+                except Exception as e:
+                    log.error(f"Error writing 'get_policies_list_detailed' sheet: {e}")
+            json_data = get_policies_permissions_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
+            if json_data:
+                try:
+                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
+                    if df is not None and not df.empty:
+                        df.to_excel(writer, sheet_name="policies_permissions", index=False)
+                    else:
+                        log.warning("Skipping 'policies_permissions' sheet because DataFrame is empty.")
+                except Exception as e:
+                    log.error(f"Error writing 'policies_permissions' sheet: {e}")
+
+            # Add boundary sheets
+            write_sheet("boundaries", lambda: get_boundaries(uuid))
+            write_sheet("group_policy_boundaries", lambda: get_group_policy_boundaries(uuid, getattr(args, "owner", "")))
+        return
+
+    # For all other API calls, dispatch and handle Excel export if requested
+    json_data = dispatch_call(args, log)
+    if args.excel:
+        try:
+            df = get_dataframe(args.call, json_data, uuid, getattr(args, "owner", ""))
+            if df is None or df.empty:
+                log.warning(f"Not writing Excel file for '{args.call}' because DataFrame is empty.")
+                return
+            excel_file = os.path.join(log_dir, f"{args.call}.xlsx")
+            sheet_name = "PolicyBindings" if "bindings" in args.call else None
+            if sheet_name:
+                df.to_excel(excel_file, sheet_name=sheet_name, index=False)
+            else:
+                df.to_excel(excel_file, index=False)
+        except Exception as e:
+            log.error(f"Failed to write Excel file {args.call}: {e}")
+
+def dispatch_call(args, log):
+    """
+    Dispatches the API call based on CLI arguments.
+    Dynamically extracts arguments from args to avoid NameError and improve robustness.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments.
+        log (logging.Logger): Logger instance for logging.
+
+    Returns:
+        Any: The result of the dispatched API call, or None if unknown call.
+    """
+    uuid = getattr(args, "uuid", None) or get_env_var("DT_UUID")
+
+    # Helper to safely extract argument or return None
+    def arg(name):
+        return getattr(args, name, None)
+
+    call_map = {
+        "get_environments_v1": lambda: get_environments_v1(uuid),
+        "get_environments_v2": lambda: get_environments_v2(uuid),
+        "get_bindings_account": lambda: get_bindings_account(uuid),
+        "get_bindings_global": lambda: get_bindings_global(uuid),
+        "get_bindings_tenant": lambda: get_bindings_tenant(arg("tenant"), uuid),
+        "get_users": lambda: get_users(uuid),
+        "get_user_groups": lambda: get_user_groups(uuid, arg("owner_type"), arg("userEmail")),
+        "get_groups": lambda: get_groups(uuid, arg("owner_type")),
+        "get_group_users": lambda: get_group_users(uuid, arg("owner_type")),
+        "get_group_roles": lambda: get_group_roles(uuid, arg("owner_type")),
+        "get_group_user_count": lambda: get_group_user_count(uuid, arg("group_uuid")),
+        "get_policy": lambda: get_policy(arg("policyuuid"), uuid),
+        "get_policies": lambda: get_policies_api(
+            arg("policyuuid"),
+            arg("leveltype"),
+            arg("levelid"),
+            arg("categories"),
+            arg("groupuuid"),
+            arg("group"),
+            arg("owner_type"),
+            uuid
+        ),
+        "get_policies_list": lambda: get_policies_list(arg("groupuuid"), arg("group"), arg("owner_type"), uuid),
+        "get_group_policies": lambda: get_group_policies(uuid, arg("owner_type"), arg("groupuuid"), arg("group")),
+        "get_policies_list_detailed": lambda: get_policies_list_detailed(uuid),
+        "get_policies_permissions_list": lambda: get_policies_permissions_list(arg("groupuuid"), arg("group"), arg("owner_type"), uuid),
+        "get_boundaries": lambda: get_boundaries(uuid),
+        "get_group_policy_boundaries": lambda: get_group_policy_boundaries(uuid, arg("owner_type")),
+    }
+
+    func = call_map.get(args.call)
+    if func:
+        result = func()
+        log.info(f"Result for {args.call}: {result}")
+        return result
+    else:
+        log.error(f"Unknown call: {args.call}")
+        return None
+    
