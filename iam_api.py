@@ -2,6 +2,7 @@ import requests
 import json
 import inspect
 from typing import Any, Dict, Optional, List, Union
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from iam_auth import get_header
 from iam_logging_utils import get_function_logger, setBegin
@@ -916,82 +917,43 @@ def get_group_policy_boundaries(uuid: str, owner_type: Optional[str] = None) -> 
         log.info(f"Processing {len(groups)} groups for boundary mappings")
         logDetails.info(f"Total groups to process: {len(groups)}")
 
-        # For each group, get its policy bindings directly
-        for group in groups:
-            group_uuid = group.get('uuid')
-            group_name = group.get('name')
-            group_owner = group.get('owner')
+        # PERFORMANCE OPTIMIZATION: Fetch environments once before the loop
+        levels_to_check = [
+            ("global", "global"),
+            ("account", uuid),
+        ]
 
-            log.info(f"Processing group: {group_name} ({group_uuid})")
-            logDetails.info(f"=" * 60)
-            logDetails.info(f"Group: {group_name} ({group_uuid}) - Owner: {group_owner}")
+        # Add all environments
+        try:
+            env_response = get_environments_v2(uuid)
+            if env_response and 'data' in env_response:
+                for env in env_response['data']:
+                    levels_to_check.append(("environment", env['id']))
+                log.info(f"Will check {len(levels_to_check)} levels (global, account, {len(env_response['data'])} environments)")
+        except Exception as e:
+            log.error(f"Error getting environments: {e}")
 
-            # Get policy bindings at all levels by directly querying bindings
-            levels_to_check = [
-                ("global", "global"),
-                ("account", uuid),
-            ]
+        # PERFORMANCE OPTIMIZATION: Process groups in parallel using ThreadPoolExecutor
+        # Use max 10 workers to avoid overwhelming the API while still getting significant speedup
+        max_workers = min(10, len(groups))
+        log.info(f"Processing groups with {max_workers} parallel workers...")
 
-            # Add all environments
-            try:
-                env_response = get_environments_v2(uuid)
-                if env_response and 'data' in env_response:
-                    for env in env_response['data']:
-                        levels_to_check.append(("environment", env['id']))
-            except Exception as e:
-                log.error(f"Error getting environments: {e}")
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # Submit all group processing tasks
+            future_to_group = {
+                executor.submit(_process_group_bindings, group, levels_to_check, uuid): group
+                for group in groups
+            }
 
-            # Check each level for bindings
-            for level_type, level_id in levels_to_check:
+            # Collect results as they complete
+            for future in as_completed(future_to_group):
+                group = future_to_group[future]
                 try:
-                    logDetails.info(f"Checking {level_type} level (ID: {level_id})...")
-
-                    # Get binding details directly
-                    binding = get_binding_details(level_type, level_id, group_uuid, uuid)
-
-                    if not binding:
-                        logDetails.info(f"  No bindings found at {level_type}/{level_id}")
-                        continue
-
-                    logDetails.info(f"  Binding retrieved! Keys: {list(binding.keys())}")
-
-                    # Extract policy bindings
-                    policy_bindings = binding.get('policyBindings', [])
-                    logDetails.info(f"  Found {len(policy_bindings)} total policy binding(s) at this level")
-
-                    # Filter for bindings that include our group UUID
-                    # Each policyBinding has a 'groups' array - we need to check if our group is in it
-                    group_policy_bindings = [pb for pb in policy_bindings if group_uuid in pb.get('groups', [])]
-                    logDetails.info(f"  Found {len(group_policy_bindings)} policy binding(s) for this group")
-
-                    # Process each policy binding for this group
-                    for pb in group_policy_bindings:
-                        policy_uuid = pb.get('policyUuid')
-                        boundaries = pb.get('boundaries', [])
-
-                        logDetails.info(f"    Policy: {policy_uuid}, Boundaries: {len(boundaries)}")
-                        if boundaries:
-                            logDetails.info(f"    Boundary UUIDs: {boundaries}")
-
-                        # Create mapping entry (even if no boundaries, to show all policy assignments)
-                        mapping = {
-                            'group_uuid': group_uuid,
-                            'group_name': group_name,
-                            'group_owner': group_owner,
-                            'policy_uuid': policy_uuid,
-                            'level_type': level_type,
-                            'level_id': level_id,
-                            'boundary_count': len(boundaries),
-                            'boundaries': boundaries
-                        }
-                        mappings.append(mapping)
-
-                        if boundaries:
-                            log.info(f"  Found policy {policy_uuid} with {len(boundaries)} boundary/ies at {level_type} level")
-
+                    group_mappings = future.result()
+                    mappings.extend(group_mappings)
+                    log.info(f"Completed processing group: {group.get('name')} ({len(group_mappings)} mappings)")
                 except Exception as e:
-                    log.error(f"Error processing {level_type} bindings for group {group_uuid}: {e}")
-                    logDetails.exception("Full exception:")
+                    log.error(f"Error processing group {group.get('name')}: {e}")
 
         log.info(f"Successfully retrieved {len(mappings)} group-policy-boundary mappings.")
         logDetails.info(f"Mappings summary: {len([m for m in mappings if m['boundary_count'] > 0])} with boundaries, {len([m for m in mappings if m['boundary_count'] == 0])} without")
@@ -1034,4 +996,83 @@ def get_binding_details(level_type: str, level_id: str, group_uuid: str, uuid: s
     except Exception as e:
         log.debug(f"Error or no bindings for group {group_uuid} at {level_type}/{level_id}: {e}")
         return None
+
+
+def _process_group_bindings(group: Dict[str, Any], levels_to_check: List[tuple], uuid: str) -> List[Dict[str, Any]]:
+    """
+    Helper function to process bindings for a single group across all levels.
+    Designed to be called in parallel via ThreadPoolExecutor.
+
+    Args:
+        group (Dict[str, Any]): Group dictionary with uuid, name, owner.
+        levels_to_check (List[tuple]): List of (level_type, level_id) tuples.
+        uuid (str): Account UUID.
+
+    Returns:
+        List[Dict[str, Any]]: List of mappings for this group.
+    """
+    log = get_function_logger("_main")
+    logDetails = get_function_logger("get_group_policy_boundaries")
+
+    group_uuid = group.get('uuid')
+    group_name = group.get('name')
+    group_owner = group.get('owner')
+    mappings = []
+
+    logDetails.info(f"=" * 60)
+    logDetails.info(f"Group: {group_name} ({group_uuid}) - Owner: {group_owner}")
+
+    # Check each level for bindings
+    for level_type, level_id in levels_to_check:
+        try:
+            logDetails.info(f"Checking {level_type} level (ID: {level_id})...")
+
+            # Get binding details directly
+            binding = get_binding_details(level_type, level_id, group_uuid, uuid)
+
+            if not binding:
+                logDetails.info(f"  No bindings found at {level_type}/{level_id}")
+                continue
+
+            logDetails.info(f"  Binding retrieved! Keys: {list(binding.keys())}")
+
+            # Extract policy bindings
+            policy_bindings = binding.get('policyBindings', [])
+            logDetails.info(f"  Found {len(policy_bindings)} total policy binding(s) at this level")
+
+            # Filter for bindings that include our group UUID
+            # Each policyBinding has a 'groups' array - we need to check if our group is in it
+            group_policy_bindings = [pb for pb in policy_bindings if group_uuid in pb.get('groups', [])]
+            logDetails.info(f"  Found {len(group_policy_bindings)} policy binding(s) for this group")
+
+            # Process each policy binding for this group
+            for pb in group_policy_bindings:
+                policy_uuid = pb.get('policyUuid')
+                boundaries = pb.get('boundaries', [])
+
+                logDetails.info(f"    Policy: {policy_uuid}, Boundaries: {len(boundaries)}")
+                if boundaries:
+                    logDetails.info(f"    Boundary UUIDs: {boundaries}")
+
+                # Create mapping entry (even if no boundaries, to show all policy assignments)
+                mapping = {
+                    'group_uuid': group_uuid,
+                    'group_name': group_name,
+                    'group_owner': group_owner,
+                    'policy_uuid': policy_uuid,
+                    'level_type': level_type,
+                    'level_id': level_id,
+                    'boundary_count': len(boundaries),
+                    'boundaries': boundaries
+                }
+                mappings.append(mapping)
+
+                if boundaries:
+                    log.info(f"  Group {group_name}: Found policy {policy_uuid} with {len(boundaries)} boundary/ies at {level_type} level")
+
+        except Exception as e:
+            log.error(f"Error processing {level_type} bindings for group {group_uuid}: {e}")
+            logDetails.exception("Full exception:")
+
+    return mappings
 

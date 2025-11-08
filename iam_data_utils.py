@@ -442,16 +442,32 @@ def get_dataframe(
                     log.warning("Resulting DataFrame is empty in get_group_policy_boundaries.")
                     return df
 
-                # Enrich with policy names
+                # PERFORMANCE OPTIMIZATION: Pre-fetch all policies once and cache them
                 if 'policy_uuid' in df.columns and uuid:
                     log.info("Enriching group_policy_boundaries with policy names...")
                     policy_cache: Dict[str, str] = {}
 
+                    # Pre-fetch all policies to avoid N+1 queries
+                    try:
+                        from iam_api import get_policies_list_detailed
+                        all_policies = get_policies_list_detailed(uuid)
+                        if all_policies:
+                            for policy in all_policies:
+                                policy_uuid = policy.get('uuid')
+                                policy_name = policy.get('name', '')
+                                if policy_uuid:
+                                    policy_cache[policy_uuid] = policy_name
+                            log.info(f"Pre-cached {len(policy_cache)} policy names for enrichment")
+                    except Exception as e:
+                        log.warning(f"Error pre-fetching policies, will use on-demand lookup: {e}")
+
                     def get_policy_name(policy_uuid):
                         if not policy_uuid:
                             return ''
+                        # Check cache first (should hit most of the time now)
                         if policy_uuid in policy_cache:
                             return policy_cache[policy_uuid]
+                        # Fallback to individual lookup if not in cache
                         try:
                             policy_data = get_policy(policy_uuid, uuid)
                             if policy_data and len(policy_data) > 0:
