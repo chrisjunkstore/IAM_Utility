@@ -60,7 +60,9 @@ set DT_CLIENT_SECRET=your-oauth-client-secret
 
 ### Required OAuth Scopes
 
-The OAuth client must have the following **read-only** scopes:
+The OAuth client must have the following scopes:
+
+#### Read-Only Scopes
 - `account-idm-read` - Read account identity and access management data
 - `iam:users:read` - Read user information
 - `iam:groups:read` - Read group information
@@ -72,7 +74,15 @@ The OAuth client must have the following **read-only** scopes:
 - `iam:service-users:use` - Required for API authentication
 - `iam:limits:read` - Read account limits
 
-**Note:** This tool is **read-only** and does not require any write permissions.
+#### Required Write Scope (Read-Only Usage)
+- `iam-policies-management` - **Required for accessing the boundaries endpoint**
+
+> **⚠️ Important Note About `iam-policies-management`:**
+> While this scope is technically classified as a "write" scope in Dynatrace's OAuth configuration, **this tool only uses it for read operations** (specifically `GET` requests to the boundaries endpoint).
+>
+> According to Dynatrace API documentation, the boundaries endpoint should accept either `iam-policies-management` OR `iam:boundaries:read`. However, in practice, `iam-policies-management` is required for the endpoint to return data successfully.
+>
+> **This tool will NEVER perform write operations** - it only retrieves data for auditing purposes. The scope is required due to a Dynatrace API limitation/documentation discrepancy.
 
 ---
 

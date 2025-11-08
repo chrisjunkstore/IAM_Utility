@@ -10,6 +10,7 @@ from iam_logging_utils import get_function_logger, setBegin
 # --- In-memory Caches ---
 _policy_cache: Dict[tuple, List[Dict[str, Any]]] = {}
 _groups_cache: Dict[tuple, List[Dict[str, Any]]] = {}
+_boundaries_cache: Dict[str, List[Dict[str, Any]]] = {}  # Cache boundaries by account UUID
 
 # --- Utility Functions ---
 
@@ -782,6 +783,7 @@ def get_policies_list_detailed(uuid: str) -> List[Dict[str, Any]]:
 def get_boundaries(uuid: str) -> List[Dict[str, Any]]:
     """
     Retrieve all policy boundaries for a given account UUID.
+    Uses global cache to avoid redundant API calls.
 
     Args:
         uuid (str): Account UUID.
@@ -789,6 +791,14 @@ def get_boundaries(uuid: str) -> List[Dict[str, Any]]:
     Returns:
         List[Dict[str, Any]]: List of boundary dictionaries.
     """
+    global _boundaries_cache
+
+    # Check cache first
+    if uuid in _boundaries_cache:
+        log = get_function_logger("_main")
+        log.info(f"Returning {len(_boundaries_cache[uuid])} cached boundaries for account {uuid}")
+        return _boundaries_cache[uuid]
+
     log = get_function_logger("_main")
     setBegin(inspect.currentframe().f_code.co_name)
     logDetails = get_function_logger(inspect.currentframe().f_code.co_name)
@@ -852,11 +862,16 @@ def get_boundaries(uuid: str) -> List[Dict[str, Any]]:
         if len(all_boundaries) == 0:
             log.info("No boundaries are configured in this account (this is normal - boundaries are optional)")
 
+        # Cache the results for future use
+        _boundaries_cache[uuid] = all_boundaries
+        log.info(f"Cached {len(all_boundaries)} boundaries for account {uuid}")
+
         return all_boundaries
 
     except Exception as e:
         log.error(f"Error fetching boundaries: {e}")
         logDetails.exception("Full exception details:")
+        # Don't cache errors - return empty list
         return []
 
 def get_boundary_details(uuid: str, boundary_uuid: str) -> Optional[Dict[str, Any]]:

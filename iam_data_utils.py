@@ -15,6 +15,33 @@ from iam_api import (
 from iam_logging_utils import get_function_logger, setBegin, get_log_dir
 from iam_config import get_env_var
 
+
+def sanitize_dataframe_for_excel(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Sanitize DataFrame for Excel export by converting all list/dict columns to strings.
+    Excel cannot serialize Python lists or dictionaries directly.
+
+    Args:
+        df (pd.DataFrame): Input DataFrame.
+
+    Returns:
+        pd.DataFrame: Sanitized DataFrame with all complex types converted to strings.
+    """
+    if df.empty:
+        return df
+
+    df_copy = df.copy()
+    for col in df_copy.columns:
+        # Check if any value in the column is a list or dict
+        sample_values = df_copy[col].dropna().head(10)
+        if len(sample_values) > 0:
+            if any(isinstance(val, (list, dict)) for val in sample_values):
+                # Convert lists/dicts to JSON strings
+                df_copy[col] = df_copy[col].apply(
+                    lambda x: json.dumps(x) if isinstance(x, (list, dict)) else x
+                )
+    return df_copy
+
 def get_policies_permissions_list(
     GroupUUID: str,
     GroupName: str,
@@ -442,6 +469,10 @@ def get_dataframe(
                     log.warning("Resulting DataFrame is empty in get_group_policy_boundaries.")
                     return df
 
+                # DEBUG: Log what we have
+                log.info(f"group_policy_boundaries DataFrame has {len(df)} rows, columns: {list(df.columns)}")
+                log.info(f"uuid parameter: {uuid}")
+
                 # PERFORMANCE OPTIMIZATION: Pre-fetch all policies once and cache them
                 if 'policy_uuid' in df.columns and uuid:
                     log.info("Enriching group_policy_boundaries with policy names...")
@@ -490,6 +521,8 @@ def get_dataframe(
                         all_boundaries = get_boundaries(uuid)
                         for boundary in all_boundaries:
                             boundary_cache[boundary.get('uuid', '')] = boundary.get('name', '')
+                        log.info(f"Cached {len(boundary_cache)} boundaries for name lookup")
+                        log.debug(f"Boundary cache keys (first 5): {list(boundary_cache.keys())[:5]}")
                     except Exception as e:
                         log.warning(f"Error fetching boundaries for enrichment: {e}")
 
@@ -498,7 +531,11 @@ def get_dataframe(
                             return ''
                         names = []
                         for b_uuid in boundary_uuids:
-                            name = boundary_cache.get(b_uuid, b_uuid)  # Fall back to UUID if name not found
+                            name = boundary_cache.get(b_uuid, None)
+                            if name is None:
+                                # DEBUG: Log when boundary is not found
+                                log.debug(f"Boundary UUID not found in cache: {b_uuid}")
+                                name = b_uuid  # Fall back to UUID
                             names.append(name)
                         return ', '.join(names)
 
@@ -594,6 +631,8 @@ def  process_call(args, log) -> None:
             if df_merged.empty:
                 log.warning("Merged DataFrame is empty for get_bindings_tenant.")
                 return
+            # Sanitize DataFrame to prevent Excel serialization errors with lists/dicts
+            df_merged = sanitize_dataframe_for_excel(df_merged)
             # Write to Excel in the correct log directory
             df_merged.to_excel(os.path.join(log_dir, "get_bindings_tenant.xlsx"), sheet_name="PolicyBindings", index=False)
         return
@@ -611,6 +650,8 @@ def  process_call(args, log) -> None:
                     if df is None or df.empty:
                         log.warning(f"Skipping sheet '{sheet_name}' because DataFrame is empty.")
                         return
+                    # Sanitize DataFrame to prevent Excel serialization errors with lists/dicts
+                    df = sanitize_dataframe_for_excel(df)
                     df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
                 except Exception as e:
                     log.error(f"Error writing sheet '{sheet_name}': {e}")
@@ -631,6 +672,7 @@ def  process_call(args, log) -> None:
                     df_merged = pd.concat(dfs, ignore_index=True)
                     if not df_merged.empty:
                         try:
+                            df_merged = sanitize_dataframe_for_excel(df_merged)
                             df_merged.to_excel(writer, sheet_name="bindings_tenant", index=False)
                         except Exception as e:
                             log.error(f"Error writing 'bindings_tenant' sheet: {e}")
@@ -653,6 +695,7 @@ def  process_call(args, log) -> None:
                 try:
                     df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
                     if df is not None and not df.empty:
+                        df = sanitize_dataframe_for_excel(df)
                         df.to_excel(writer, sheet_name="policies", index=False)
                     else:
                         log.warning("Skipping 'policies' sheet because DataFrame is empty.")
@@ -664,21 +707,27 @@ def  process_call(args, log) -> None:
                 try:
                     df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
                     if df is not None and not df.empty:
+                        df = sanitize_dataframe_for_excel(df)
                         df.to_excel(writer, sheet_name="get_policies_list_detailed", index=False)
                     else:
                         log.warning("Skipping 'get_policies_list_detailed' sheet because DataFrame is empty.")
                 except Exception as e:
                     log.error(f"Error writing 'get_policies_list_detailed' sheet: {e}")
-            json_data = get_policies_permissions_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
-            if json_data:
-                try:
-                    df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
-                    if df is not None and not df.empty:
-                        df.to_excel(writer, sheet_name="policies_permissions", index=False)
-                    else:
-                        log.warning("Skipping 'policies_permissions' sheet because DataFrame is empty.")
-                except Exception as e:
-                    log.error(f"Error writing 'policies_permissions' sheet: {e}")
+            # Skip policies_permissions if no group specified (would be too slow and potentially error-prone)
+            if getattr(args, "groupUuid", "") or getattr(args, "groupName", ""):
+                json_data = get_policies_permissions_list(getattr(args, "groupUuid", ""), getattr(args, "groupName", ""), getattr(args, "owner", ""), uuid)
+                if json_data:
+                    try:
+                        df = get_dataframe("get_policies_list", json_data, uuid, getattr(args, "owner", ""))
+                        if df is not None and not df.empty:
+                            df = sanitize_dataframe_for_excel(df)
+                            df.to_excel(writer, sheet_name="policies_permissions", index=False)
+                        else:
+                            log.warning("Skipping 'policies_permissions' sheet because DataFrame is empty.")
+                    except Exception as e:
+                        log.error(f"Error writing 'policies_permissions' sheet: {e}")
+            else:
+                log.info("Skipping 'policies_permissions' sheet - requires --groupUuid or --groupName")
 
             # Add boundary sheets
             write_sheet("boundaries", lambda: get_boundaries(uuid))
@@ -693,6 +742,8 @@ def  process_call(args, log) -> None:
             if df is None or df.empty:
                 log.warning(f"Not writing Excel file for '{args.call}' because DataFrame is empty.")
                 return
+            # Sanitize DataFrame to prevent Excel serialization errors with lists/dicts
+            df = sanitize_dataframe_for_excel(df)
             excel_file = os.path.join(log_dir, f"{args.call}.xlsx")
             sheet_name = "PolicyBindings" if "bindings" in args.call else None
             if sheet_name:
